@@ -69,6 +69,17 @@ class SecurityApiTest extends AbstractApiTest {
     }
 
     @Test
+    void keyLookupIsCachedSoADirectDbChangeIsNotSeenUntilTheTtlEnds() throws Exception {
+        String key = newKey(newTenant());
+        mvc.perform(get(ENDPOINTS).header("Authorization", "Bearer " + key)).andExpect(status().isOk());   // fills the cache
+
+        // flip the flag behind the app's back (no cache invalidation) -> the 60 s trade-off, on purpose
+        jdbc.update("UPDATE api_key SET active = false WHERE prefix = ?", key.split("_")[2]);
+
+        mvc.perform(get(ENDPOINTS).header("Authorization", "Bearer " + key)).andExpect(status().isOk());
+    }
+
+    @Test
     void everyKindOfFailureLooksTheSameFromOutside() throws Exception {
         String key = newKey(newTenant());
         String wrongSecret = key.substring(0, key.length() - 1) + (key.endsWith("0") ? "1" : "0");

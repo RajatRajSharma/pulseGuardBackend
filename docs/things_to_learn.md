@@ -268,7 +268,7 @@ In the Spring Security reference docs: the **Servlet Applications → Architectu
 
 ## 5. Caffeine cache + timing leaks
 
-> **Status:** the timing-leak part is already in the code. The Caffeine cache is **planned, not built yet** (Day 6 AI item).
+> **Status:** built. Cache = `security/ApiKeyLookup` (60 s for known keys, 5 s for unknown prefixes, max 10,000 entries). The filter uses it; `ApiKeyService.revoke` evicts after commit. Unit tests: `ApiKeyLookupTest`.
 
 ### 5a. Why a cache
 

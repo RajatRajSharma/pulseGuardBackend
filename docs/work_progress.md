@@ -94,7 +94,7 @@ Goal: `POST /api/v1/events` authenticates, rate-limits, dedupes, publishes to Ka
 - ✅ Write `ApiKeyAuthFilter` yourself: parse header → prefix lookup → hash compare → `AuthContext`
 - ✅ Wire `SecurityConfig` (stateless, public `/actuator/health`)
 - ✅ Return 401 problem+json for bad/missing key
-- [ ] **(AI)** Add Caffeine cache (60 s) for key lookup; review the filter for timing leaks
+- ✅ **(AI)** Add Caffeine cache (60 s) for key lookup; review the filter for timing leaks
 - Learned / Stuck: 
 
 ### Day 7 — Event endpoint skeleton + Redis basics

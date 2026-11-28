@@ -7,9 +7,12 @@ import com.pulseguard.backend.exception.NotFoundException;
 import com.pulseguard.backend.repository.ApiKeyRepository;
 import com.pulseguard.backend.repository.TenantRepository;
 import com.pulseguard.backend.security.ApiKeyHasher;
+import com.pulseguard.backend.security.ApiKeyLookup;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.security.SecureRandom;
 import java.util.HexFormat;
@@ -22,6 +25,7 @@ public class ApiKeyService {
     private static final SecureRandom RANDOM = new SecureRandom();
     private final ApiKeyRepository apiKeyRepository;
     private final TenantRepository tenantRepository;
+    private final ApiKeyLookup apiKeyLookup;
 
     @Transactional
     public ApiKeyResponse create(UUID tenantId, CreateApiKeyRequest request) {
@@ -51,6 +55,22 @@ public class ApiKeyService {
         ApiKey apiKey = apiKeyRepository.findByIdAndTenantId(id, tenantId)
                 .orElseThrow(() -> new NotFoundException("API key not found"));
         apiKey.setActive(false);   // not deleted: the row stays for history, the key just stops working
+        evictFromCacheAfterCommit(apiKey.getPrefix());
+    }
+
+    // Evict AFTER the commit. If we evicted before, a request could reload the still-active row
+    // from the DB in the gap and cache it again for 60 s.
+    private void evictFromCacheAfterCommit(String prefix) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    apiKeyLookup.invalidate(prefix);
+                }
+            });
+        } else {
+            apiKeyLookup.invalidate(prefix);
+        }
     }
 
     private String randomHex(int byteCount) {

@@ -1,7 +1,5 @@
 package com.pulseguard.backend.security;
 
-import com.pulseguard.backend.entity.ApiKey;
-import com.pulseguard.backend.repository.ApiKeyRepository;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -13,8 +11,6 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
-import java.time.Instant;
-import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Optional;
 import java.util.regex.Matcher;
@@ -26,10 +22,10 @@ public class ApiKeyAuthFilter extends OncePerRequestFilter {
     private static final Pattern KEY_FORMAT = Pattern.compile("^pg_live_([0-9a-f]{12})_[0-9a-f]{64}$");
     private static final byte[] DUMMY_HASH = ApiKeyHasher.hash("pg_live_no_such_key");
 
-    private final ApiKeyRepository apiKeyRepository;
+    private final ApiKeyLookup apiKeyLookup;
 
-    public ApiKeyAuthFilter(ApiKeyRepository apiKeyRepository) {
-        this.apiKeyRepository = apiKeyRepository;
+    public ApiKeyAuthFilter(ApiKeyLookup apiKeyLookup) {
+        this.apiKeyLookup = apiKeyLookup;
     }
 
     @Override
@@ -48,32 +44,24 @@ public class ApiKeyAuthFilter extends OncePerRequestFilter {
             return;
         }
 
-        Optional<ApiKey> found = apiKeyRepository.findByPrefix(matcher.group(1));   // 2. prefix lookup
+        Optional<ApiKeyLookup.CachedKey> found = apiKeyLookup.find(matcher.group(1));   // 2. prefix lookup (cache first, then DB)
 
         // 3. hash compare. Always compare, even if the prefix is unknown, so "no such key"
-        //    and "wrong secret" take the same time.
-        byte[] expectedHash = found.map(ApiKey::getKeyHash).orElse(DUMMY_HASH);
+        //    and "wrong secret" take the same time. A cache hit or miss only changes how fast we
+        //    FETCH the row; the compare below runs the same way on every path.
+        byte[] expectedHash = found.map(ApiKeyLookup.CachedKey::keyHash).orElse(DUMMY_HASH);
         boolean hashMatches = ApiKeyHasher.matches(rawKey, expectedHash);
 
-        if (found.isEmpty() || !hashMatches || !found.get().isActive()) {
+        if (found.isEmpty() || !hashMatches || !found.get().active()) {
             return;
         }
 
-        ApiKey apiKey = found.get();
-        touchLastUsed(apiKey);
+        ApiKeyLookup.CachedKey apiKey = found.get();
+        apiKeyLookup.recordUse(apiKey);
 
         // 4. AuthContext = "who is calling": the tenant that owns this key
-        AuthContext context = new AuthContext(apiKey.getTenantId(), apiKey.getId());
+        AuthContext context = new AuthContext(apiKey.tenantId(), apiKey.id());
         SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(
                 context, null, List.of(new SimpleGrantedAuthority("ROLE_API_CLIENT"))));
-    }
-
-    // at most one DB write per key per minute, never one per request
-    private void touchLastUsed(ApiKey apiKey) {
-        Instant now = Instant.now();
-        Instant lastUsed = apiKey.getLastUsedAt();
-        if (lastUsed == null || lastUsed.isBefore(now.minus(1, ChronoUnit.MINUTES))) {
-            apiKeyRepository.updateLastUsedAt(apiKey.getId(), now);
-        }
     }
 }

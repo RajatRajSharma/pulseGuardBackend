@@ -41,6 +41,19 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
         return problem;
     }
 
+    // Too many requests: 429 + Retry-After (whole seconds, rounded UP so the client never retries too early)
+    @ExceptionHandler(RateLimitedException.class)
+    public ResponseEntity<ProblemDetail> handleRateLimited(RateLimitedException ex) {
+        long seconds = Math.max(1, (ex.retryAfter().toMillis() + 999) / 1000);
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(
+                HttpStatus.TOO_MANY_REQUESTS, "Rate limit exceeded. Retry after " + seconds + " seconds.");
+        problem.setTitle("Too many requests");
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .header(HttpHeaders.RETRY_AFTER, String.valueOf(seconds))
+                .header("X-RateLimit-Remaining", "0")
+                .body(problem);
+    }
+
     // Anything unexpected: log it for us, hide details from the client
     @ExceptionHandler(Exception.class)
     public ProblemDetail handleUnexpected(Exception ex) {

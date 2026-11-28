@@ -112,4 +112,6 @@ flowchart LR
 - [Senior-dev learning notes](docs/growth_of_SeniorSD.md) — general lessons.
 - [Original blueprint](docs/PulseGuard_Project_Blueprint.md) — first idea and roadmap.
 - [Things to learn](docs/things_to_learn.md) — cursor pagination, encryption, API keys, Spring Security, caching (with flows).
+- [Security and auth](docs/security_and_auth.md) — full authentication and authorization story, special cases, and an interview script.
+- [Redis](docs/redis.md) — what Redis does here, Docker setup, commands, idempotency (built), rate limiter and circuit breaker (planned), interview script.
 - [Work progress](docs/work_progress.md) — the day-by-day plan and what is done.

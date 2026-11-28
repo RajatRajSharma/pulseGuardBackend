@@ -2,6 +2,7 @@ package com.pulseguard.backend.security;
 
 import com.pulseguard.backend.entity.ApiKey;
 import com.pulseguard.backend.repository.ApiKeyRepository;
+import com.pulseguard.backend.repository.TenantRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -24,7 +25,9 @@ class ApiKeyLookupTest {
     @BeforeEach
     void setUp() {
         repo = mock(ApiKeyRepository.class);
-        lookup = new ApiKeyLookup(repo);
+        TenantRepository tenants = mock(TenantRepository.class);
+        when(tenants.findRatePerMinuteById(any())).thenReturn(Optional.of(6000));
+        lookup = new ApiKeyLookup(repo, tenants);
     }
 
     private ApiKey row(String prefix) {

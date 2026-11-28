@@ -23,7 +23,7 @@ import java.util.UUID;
 
 @SpringBootTest
 @AutoConfigureMockMvc
-@Import(PostgresTestConfig.class)
+@Import({PostgresTestConfig.class, RedisTestConfig.class})
 public abstract class AbstractApiTest {
 
     static {

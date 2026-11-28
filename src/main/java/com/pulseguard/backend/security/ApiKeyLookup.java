@@ -4,6 +4,7 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.pulseguard.backend.entity.ApiKey;
 import com.pulseguard.backend.repository.ApiKeyRepository;
+import com.pulseguard.backend.repository.TenantRepository;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
@@ -30,14 +31,16 @@ public class ApiKeyLookup {
         private final UUID tenantId;
         private final byte[] keyHash;
         private final boolean active;
+        private final int ratePerMinute;   // the tenant's limit, cached together with the key
         // when we last wrote last_used_at; shared by all requests that hit this cache entry
         private final AtomicReference<Instant> lastUsedAt;
 
-        private CachedKey(ApiKey row) {
+        private CachedKey(ApiKey row, int ratePerMinute) {
             this.id = row.getId();
             this.tenantId = row.getTenantId();
             this.keyHash = row.getKeyHash();
             this.active = row.isActive();
+            this.ratePerMinute = ratePerMinute;
             this.lastUsedAt = new AtomicReference<>(row.getLastUsedAt());
         }
 
@@ -45,9 +48,11 @@ public class ApiKeyLookup {
         public UUID tenantId() { return tenantId; }
         public byte[] keyHash() { return keyHash; }
         public boolean active() { return active; }
+        public int ratePerMinute() { return ratePerMinute; }
     }
 
     private final ApiKeyRepository apiKeyRepository;
+    private final TenantRepository tenantRepository;
 
     private final Cache<String, CachedKey> keys = Caffeine.newBuilder()
             .expireAfterWrite(KEY_TTL)
@@ -60,8 +65,9 @@ public class ApiKeyLookup {
             .maximumSize(MAX_ENTRIES)
             .build();
 
-    public ApiKeyLookup(ApiKeyRepository apiKeyRepository) {
+    public ApiKeyLookup(ApiKeyRepository apiKeyRepository, TenantRepository tenantRepository) {
         this.apiKeyRepository = apiKeyRepository;
+        this.tenantRepository = tenantRepository;
     }
 
     public Optional<CachedKey> find(String prefix) {
@@ -69,12 +75,19 @@ public class ApiKeyLookup {
             return Optional.empty();
         }
         // on a miss Caffeine runs the loader once, even if many threads ask at the same time; null is not cached
-        CachedKey key = keys.get(prefix, p -> apiKeyRepository.findByPrefix(p).map(CachedKey::new).orElse(null));
+        CachedKey key = keys.get(prefix, p -> apiKeyRepository.findByPrefix(p).map(this::toCached).orElse(null));
         if (key == null) {
             unknownPrefixes.put(prefix, Boolean.TRUE);
             return Optional.empty();
         }
         return Optional.of(key);
+    }
+
+    // runs only on a cache miss: the key row plus the tenant's rate limit
+    private CachedKey toCached(ApiKey row) {
+        int ratePerMinute = tenantRepository.findRatePerMinuteById(row.getTenantId())
+                .orElseThrow(() -> new IllegalStateException("API key has no tenant: " + row.getId()));
+        return new CachedKey(row, ratePerMinute);
     }
 
     /** Forget this prefix now. Called when a key is revoked so it stops working immediately (on this instance). */

@@ -106,10 +106,10 @@ Goal: `POST /api/v1/events` authenticates, rate-limits, dedupes, publishes to Ka
 - Learned / Stuck: 
 
 ### Day 8 — Sliding-window rate limiter (Lua)
-- [ ] Read LLD §6. Write the Lua script yourself in `scripts/rate_limit.lua`
-- [ ] Write `RateLimiter` port + `RedisSlidingWindowLimiter` (`EVALSHA`) yourself
-- [ ] Return 429 with `Retry-After` + `X-RateLimit-Remaining`
-- [ ] **(AI)** Write the concurrency test: 1000 parallel calls, assert allowed ≤ limit
+- ✅ Read LLD §6. Write the Lua script yourself in `scripts/rate_limit.lua`
+- ✅ Write `RateLimiter` port + `RedisSlidingWindowLimiter` (`EVALSHA`) yourself
+- ✅ Return 429 with `Retry-After` + `X-RateLimit-Remaining`
+- ✅ **(AI)** Write the concurrency test: 1000 parallel calls, assert allowed ≤ limit
 - Learned / Stuck: 
 
 ### Day 9 — Kafka producer

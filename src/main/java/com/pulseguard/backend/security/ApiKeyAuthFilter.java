@@ -60,7 +60,7 @@ public class ApiKeyAuthFilter extends OncePerRequestFilter {
         apiKeyLookup.recordUse(apiKey);
 
         // 4. AuthContext = "who is calling": the tenant that owns this key
-        AuthContext context = new AuthContext(apiKey.tenantId(), apiKey.id());
+        AuthContext context = new AuthContext(apiKey.tenantId(), apiKey.id(), apiKey.ratePerMinute());
         SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(
                 context, null, List.of(new SimpleGrantedAuthority("ROLE_API_CLIENT"))));
     }

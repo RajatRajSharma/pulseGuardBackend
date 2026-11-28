@@ -98,7 +98,7 @@ Goal: `POST /api/v1/events` authenticates, rate-limits, dedupes, publishes to Ka
 - Learned / Stuck: 
 
 ### Day 7 — Event endpoint skeleton + Redis basics
-- [ ] `EventRequest` / `EventAccepted` DTOs, `EventController` `POST /events` returning 202 (no logic yet)
+- ✅ `EventRequest` / `EventAccepted` DTOs, `EventController` `POST /events` returning 202 (no logic yet)
 - [ ] Learn Redis basics in `redis-cli`: `SET NX`, `EXPIRE`, `ZADD`, `ZREMRANGEBYSCORE`, `ZCARD`
 - [ ] Configure Redis client (Lettuce via Spring Data Redis) — **(AI)** for the config class only
 - [ ] Write `IdempotencyStore` interface + `RedisIdempotencyStore` (`begin` / `complete` / `abandon`) yourself

@@ -8,8 +8,9 @@ Short notes on the new ideas used so far, each with a flow and a tiny snippet. R
 | 2 | [Secret encryption (AES-GCM)](#2-secret-encryption-at-rest-aes-gcm) | `security/SecretCipher` | Day 4 |
 | 3 | [API keys: generate, hash, show once](#3-api-keys-generate-hash-show-once) | `ApiKeyService`, `security/ApiKeyHasher` | Day 5 |
 | 4 | [Spring Security filter chain](#4-spring-security-filter-chain) | `config/SecurityConfig`, `security/ApiKeyAuthFilter` | Day 6 |
-| 5 | [Caffeine cache + timing leaks](#5-caffeine-cache--timing-leaks) | not built yet (Day 6 AI item) | Day 6 |
+| 5 | [Caffeine cache + timing leaks](#5-caffeine-cache--timing-leaks) | `security/ApiKeyLookup` | Day 6 |
 | 6 | [How to write "Learned / Stuck"](#6-how-to-write-learned--stuck) | `docs/work_progress.md` | every day |
+| 7 | [Redis basics + idempotency](#7-redis-basics--idempotency) | `redis/RedisIdempotencyStore`, `port/IdempotencyStore` | Day 7 |
 
 ---
 
@@ -350,3 +351,40 @@ If you can't say it in one plain sentence, you haven't understood it yet. Go bac
 | 6 | "Stuck: how does the cache know a key was revoked on another server?" |
 
 A "Stuck" line is useful: bring it to the next AI review and ask about exactly that.
+
+---
+
+## 7. Redis basics + idempotency
+
+Redis is an in-memory key-value store. Try these in `docker exec -it pulseguard-redis redis-cli`.
+
+| Command | Meaning | Try it |
+|---------|---------|--------|
+| `SET k v NX EX 10` | Set only if `k` does not exist (`NX`), and delete it after 10 s (`EX`). One atomic step. | `SET lock a NX EX 10` → `OK`; again → `(nil)` |
+| `EXPIRE k 60` / `TTL k` | Give a key a lifetime / see the seconds left (`-1` none, `-2` gone). | `EXPIRE lock 60`, `TTL lock` |
+| `ZADD z 100 a` | Add member `a` to a sorted set with score 100. | `ZADD z 100 a 200 b` |
+| `ZREMRANGEBYSCORE z 0 150` | Delete members with score 0..150. | removes `a` |
+| `ZCARD z` | Count members. | `1` |
+
+The last three are the sliding-window rate limiter (Day 8): score = request time, remove old ones, count the rest.
+
+### How idempotency uses `SET NX`
+
+```
+begin(key):  SET idem:{tenant}:{key} IN_PROGRESS NX EX 300
+               OK    -> Fresh        (we own it; process the event)
+               (nil) -> GET the key
+                          "IN_PROGRESS"  -> InProgress  (409)
+                          "DONE:<id>"    -> Duplicate   (200 + original id)
+complete():  SET idem:{tenant}:{key} DONE:<eventId> EX 86400
+abandon():   DEL idem:{tenant}:{key}
+```
+
+- `NX` makes the claim atomic: if two requests arrive together, Redis lets exactly one win.
+- The TTL on `IN_PROGRESS` means a crashed server cannot lock a key forever.
+- Known gap: if our marker expires while we are still working, another request can claim the key, and our later `abandon()` would delete their marker. Fixing it needs an owner token and a Lua script; the 5-minute TTL makes it rare.
+
+### Check yourself
+- Why is `SET NX EX` safer than `GET` then `SET`?
+- What happens to a key if the app crashes after `begin()`?
+- Why is the tenant id part of the Redis key?

@@ -9,6 +9,7 @@ import com.pulseguard.backend.exception.NotFoundException;
 import com.pulseguard.backend.repository.EndpointRepository;
 import com.pulseguard.backend.repository.TenantRepository;
 import com.pulseguard.backend.security.SecretCipher;
+import com.pulseguard.backend.util.AfterCommit;
 import com.pulseguard.backend.util.EndpointCursor;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.PageRequest;
@@ -31,6 +32,7 @@ public class EndpointService {
     private final EndpointRepository endpointRepository;
     private final TenantRepository tenantRepository;
     private final SecretCipher secretCipher;
+    private final EndpointMatcher endpointMatcher;
 
     @Transactional(readOnly = true)
     public PageResponse<EndpointResponse> list(UUID tenantId, int limit, String cursor) {
@@ -67,12 +69,19 @@ public class EndpointService {
 
         if (request.maxConcurrency() != null) endpoint.setMaxConcurrency(request.maxConcurrency());
 
+        forgetCachedMatches(tenantId);
         return EndpointResponse.from(endpoint);   // saved automatically when the transaction commits
     }
 
     @Transactional
     public void delete(UUID tenantId, UUID id) {
         endpointRepository.delete(findOwned(tenantId, id));
+        forgetCachedMatches(tenantId);
+    }
+
+    // The event matching cache must not keep serving the old list of endpoints.
+    private void forgetCachedMatches(UUID tenantId) {
+        AfterCommit.run(() -> endpointMatcher.invalidate(tenantId));
     }
 
     private Endpoint findOwned(UUID tenantId, UUID id) {
@@ -98,6 +107,7 @@ public class EndpointService {
         }
 
         Endpoint saved = endpointRepository.saveAndFlush(endpoint);
+        forgetCachedMatches(tenantId);
         return EndpointResponse.from(saved, secret);
     }
 

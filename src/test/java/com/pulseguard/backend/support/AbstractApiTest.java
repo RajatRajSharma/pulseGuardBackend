@@ -4,6 +4,7 @@ import com.pulseguard.backend.dto.request.CreateApiKeyRequest;
 import com.pulseguard.backend.entity.Tenant;
 import com.pulseguard.backend.repository.TenantRepository;
 import com.pulseguard.backend.service.ApiKeyService;
+import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -21,9 +22,9 @@ import java.util.Map;
 import java.util.TimeZone;
 import java.util.UUID;
 
-@SpringBootTest
+@SpringBootTest(properties = "spring.kafka.admin.auto-create=false")   // API tests use a fake publisher: no broker, no topic creation
 @AutoConfigureMockMvc
-@Import({PostgresTestConfig.class, RedisTestConfig.class})
+@Import({PostgresTestConfig.class, RedisTestConfig.class, FakePublisherConfig.class})
 public abstract class AbstractApiTest {
 
     static {
@@ -35,6 +36,12 @@ public abstract class AbstractApiTest {
     @Autowired protected ApiKeyService apiKeyService;
     @Autowired protected JdbcTemplate jdbc;
     @Autowired protected ObjectMapper mapper;
+    @Autowired protected RecordingEventPublisher publisher;
+
+    @BeforeEach
+    void resetPublisher() {
+        publisher.reset();
+    }
 
     private final Map<String, String> keysByTenant = new HashMap<>();
 

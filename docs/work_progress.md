@@ -124,6 +124,14 @@ Goal: `POST /api/v1/events` authenticates, rate-limits, dedupes, publishes to Ka
 - ✅ Write `IngestEventService.ingest` (LLD §5.2): rate limit → idempotency → fan-out publish → complete/abandon
 - ✅ Endpoint matching by event type (+ **(AI)** Caffeine cache with invalidation on endpoint CRUD)
 - [ ] End-to-end manual test with curl: 202, 200 duplicate, 429, 401
+- [ ] **Before Week 3, check everything on the real stack** (`docker compose up -d`, Docker Desktop running):
+  - [ ] `./mvnw test` is all green, including the Lua limiter test (1000 parallel calls), `KafkaEventPublisherTest` and `EventApiTest`
+  - [ ] Send an event, then read it with `kafka-console-consumer`: key = endpoint id, same endpoint = same partition, `payloadJson` is a string
+  - [ ] Same `Idempotency-Key` twice: 202, then 200 `duplicate:true`, and only **one** message in Kafka
+  - [ ] Kafka down (`docker compose stop kafka`): event gets 503; after `start`, the same key gets 202
+  - [ ] Redis down (`docker compose stop redis`): event without a key still gets 202 (rate limiter fails open, one warning in the log); with a key it gets 503; after `start` all is normal
+  - [ ] Endpoint cache: create an endpoint → event publishes 1 message; PATCH its `eventTypes` → the next event publishes none (no 30 s wait)
+  - [ ] Over the limit: 429 with `Retry-After` and `X-RateLimit-Remaining: 0`; `curl -i` shows both headers
 - [ ] **(AI)** Week 2 review + write the `ResilientRateLimiter` decorator (Redis down → fail-open) after I understand why
 - Learned / Stuck: 
 

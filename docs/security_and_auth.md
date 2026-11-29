@@ -10,6 +10,7 @@ Every file name below is a link. Click it to open the code at the right line.
 ## Table of contents
 
 1. [The 60-second pitch](#1-the-60-second-pitch)
+   - [1A. Auth types at a glance (flow diagrams)](#1a-auth-types-at-a-glance-flow-diagrams)
 2. [Big picture: who calls us and how they prove it](#2-big-picture)
 3. [What is built vs planned](#3-what-is-built-vs-planned)
 4. [Journey of one request (step by step)](#4-journey-of-one-request)
@@ -46,6 +47,200 @@ Every file name below is a link. Click it to open the code at the right line.
 > For API keys I generate a random key, show it **once**, and store only its **SHA-256 hash** plus a short public **prefix**. On each request a Spring Security filter reads the `Authorization: Bearer` header, finds the row by prefix (through a **Caffeine cache**), compares hashes in **constant time**, and puts an `AuthContext(tenantId, apiKeyId, ratePerMinute)` into the security context.
 >
 > Controllers never read the tenant from the request. They get it from the key, and every database query filters by it, so one tenant can't see another's data. Failures return the **same 401 body** whatever the reason, so attackers learn nothing. Webhook signing secrets are **encrypted with AES-GCM**, because unlike API keys we must be able to read them back."
+
+---
+
+## 1A. Auth types at a glance (flow diagrams)
+
+**Short answer: 2 directions, 3 credentials.**
+
+- **Inbound** (someone calls PulseGuard): we must check **who is calling**.
+- **Outbound** (PulseGuard calls the customer's webhook URL): the customer must check **that it really was us**.
+
+Inbound has two credentials, because a **person** and an **app** are different callers. A person logs in (dashboard, creating secrets, managing endpoints). The app then uses the key that person created. So the "login to set secrets" and the "dashboard" are the **same type**, as you said. The app's API key is its own type, because it is what every event call uses.
+
+| # | Type | Direction | Who proves what | Credential | Used for | Status |
+|---|---|---|---|---|---|---|
+| 1 | **Person login** | inbound | A person proves who they are to us | Email + password, then a **JWT** with a role (`VIEWER` / `ADMIN` / `PLATFORM_ADMIN`) | Dashboard, creating and revoking API keys, managing endpoints and secrets, replay, settings | 🟡 today: shared admin login (Basic) for keys. JWT login ⬜ planned (Day 21) |
+| 2 | **App API key** | inbound | A customer's app proves which customer it is | `Authorization: Bearer pg_live_...` | `POST /events` (and endpoint calls today) | ✅ built |
+| 3 | **Webhook signature** | outbound | We prove to the receiver that the call is from us and wasn't changed | HMAC-SHA256 signature using the endpoint's `whsec_` secret | Every webhook we send | ⬜ planned (Day 12) |
+
+### Overview
+
+```mermaid
+flowchart LR
+    subgraph IN["INBOUND: they call us, we check WHO they are"]
+        P["Person at the customer<br/>dashboard and management"]
+        A["Customer's app<br/>the sender"]
+    end
+    PG(["PulseGuard"])
+    subgraph OUT["OUTBOUND: we call them, THEY check it was us"]
+        R["Customer's receiver URL<br/>the webhook endpoint"]
+    end
+    P -->|"1. login, then JWT"| PG
+    A -->|"2. API key"| PG
+    PG -->|"3. signed webhook, HMAC"| R
+```
+
+### Type 1: person login (JWT) ⬜ planned
+
+```mermaid
+sequenceDiagram
+    actor U as Person
+    participant D as Dashboard
+    participant API as PulseGuard
+    participant DB as Postgres
+    U->>D: email and password
+    D->>API: POST /auth/login
+    API->>DB: find user, check bcrypt password hash
+    API-->>D: access JWT (short) and refresh token (long)
+    D->>API: GET /endpoints with Authorization Bearer JWT
+    API->>API: JwtFilter checks signature and expiry, reads tenant and role
+    alt role is allowed
+        API-->>D: 200, data of this tenant only
+    else role is too low
+        API-->>D: 403
+    end
+    D->>API: POST /auth/refresh when the JWT expires
+    API-->>D: new JWT and a rotated refresh token
+```
+
+Today, in place of this: a shared admin login (HTTP Basic) for `/api-keys`, with the tenant chosen by an `X-Tenant-Id` header (see [5.12](#512-temporary-admin-login)).
+
+### Type 2: app API key ✅ built
+
+```mermaid
+flowchart TD
+    A["App sends request<br/>Authorization: Bearer pg_live_...<br/>(bank backend: payment.succeeded)"] --> B{"Right shape?"}
+    B -->|"no"| X["401, same body for every failure<br/>(wrong, unknown or revoked key)"]
+    B -->|"yes"| C["Find the key by its public prefix<br/>Caffeine cache, then Postgres<br/>(prefix ab12cd34ef56)"]
+    C --> D{"Hash of the key equals the stored hash?<br/>always compared, dummy hash if unknown"}
+    D -->|"no"| X
+    D -->|"yes"| E{"Key active?"}
+    E -->|"revoked"| X
+    E -->|"active"| F["AuthContext<br/>tenant, key id, rate limit<br/>(tenant = SafeBank)"]
+    F --> G{"URL rule needs ROLE_API_CLIENT"}
+    G -->|"wrong role"| Y["403"]
+    G -->|"ok"| H["Controller uses auth.tenantId()<br/>every query filters by tenant<br/>(only SafeBank's data, then 202)"]
+```
+
+### Type 3: webhook signature ⬜ planned
+
+```mermaid
+sequenceDiagram
+    participant W as PulseGuard worker
+    participant DB as Postgres
+    participant R as Customer receiver
+    W->>DB: load the endpoint row
+    W->>W: decrypt secret_enc with the master key (AES-GCM)
+    W->>W: SSRF check on the URL
+    W->>W: signature = HMAC-SHA256 of timestamp.body using the secret
+    W->>R: POST url with header X-PulseGuard-Signature t=...,v1=...
+    R->>R: recompute the HMAC with its own copy of whsec, compare in constant time
+    R->>R: reject if the timestamp is older than about 5 minutes (replay)
+    R-->>W: 2xx means delivered, anything else means retry
+```
+
+### One graph: how secrets are created and stored, and how a call is handled
+
+Green = built. Yellow dashed = planned. Blue cylinders = where data is stored.
+
+```mermaid
+flowchart TB
+    subgraph SETUP["A. SETUP (once): how secrets are created and stored"]
+        ADM["Admin person logs in<br/>today: shared admin login<br/>planned: JWT with ADMIN role"]
+        MKEY["POST /api-keys"]
+        GKEY["Generate key pg_live_prefix_secret<br/>256 random bits from SecureRandom"]
+        HKEY["SHA-256 hash of the key"]
+        SHOW1["Full key shown ONCE<br/>to the customer's app"]
+        APPC["Caller of POST /endpoints<br/>today: sender app with API key<br/>planned: admin with JWT"]
+        MEP["POST /endpoints<br/>url and event types"]
+        GSEC["Generate webhook secret<br/>whsec_random"]
+        ESEC["Encrypt with AES-256-GCM<br/>random IV, master key from config"]
+        SHOW2["Secret shown ONCE<br/>to the customer's receiver"]
+        ADM --> MKEY --> GKEY
+        GKEY --> HKEY
+        GKEY --> SHOW1
+        APPC --> MEP --> GSEC
+        GSEC --> ESEC
+        GSEC --> SHOW2
+    end
+
+    PGK[("Postgres api_key<br/>prefix and key_hash<br/>never the key")]
+    PGE[("Postgres endpoint<br/>secret_enc<br/>never the plain secret")]
+    HKEY --> PGK
+    ESEC --> PGE
+
+    subgraph INGEST["B. EVERY EVENT: how an incoming call is checked"]
+        CALL["Sender app<br/>POST /api/v1/events<br/>Authorization: Bearer API key"]
+        SHAPE{"Key shape ok?"}
+        CACHE{"In Caffeine cache?<br/>60 s"}
+        LOAD["Read api_key and the tenant limit<br/>from Postgres, then cache"]
+        HASH{"Hash of key equals stored hash?<br/>dummy hash if prefix unknown"}
+        ACTIVE{"Key active?"}
+        CTX["AuthContext<br/>tenant, key id, rate limit"]
+        ROLE{"ROLE_API_CLIENT?"}
+        VALID{"Body valid?"}
+        RATE{"Redis sliding window<br/>under the limit?"}
+        IDEM{"Redis idempotency<br/>SET NX"}
+        PUB["Publish to Kafka"]
+        OK["202 Accepted<br/>X-RateLimit-Remaining"]
+        E401["401<br/>same body for every failure"]
+        E403["403"]
+        E400["400 field errors"]
+        E429["429 Retry-After"]
+        E409["409 in progress"]
+        D200["200 duplicate<br/>original eventId"]
+        CALL --> SHAPE
+        SHAPE -->|"no"| E401
+        SHAPE -->|"yes"| CACHE
+        CACHE -->|"hit"| HASH
+        CACHE -->|"miss"| LOAD --> HASH
+        HASH -->|"no"| E401
+        HASH -->|"yes"| ACTIVE
+        ACTIVE -->|"no"| E401
+        ACTIVE -->|"yes"| CTX --> ROLE
+        ROLE -->|"no"| E403
+        ROLE -->|"yes"| VALID
+        VALID -->|"no"| E400
+        VALID -->|"yes"| RATE
+        RATE -->|"over"| E429
+        RATE -->|"ok"| IDEM
+        IDEM -->|"in progress"| E409
+        IDEM -->|"duplicate"| D200
+        IDEM -->|"fresh"| PUB --> OK
+    end
+    PGK -.->|"read on a cache miss"| LOAD
+
+    subgraph DELIVER["C. DELIVERY: how we call the customer"]
+        WRK["Worker reads the Kafka message"]
+        LOAD2["Load the endpoint row"]
+        DEC["Decrypt secret_enc<br/>with the master key"]
+        SSRF["SSRF check on the URL"]
+        SIGN["HMAC-SHA256<br/>timestamp.body with the secret"]
+        SEND["POST to the customer's URL<br/>X-PulseGuard-Signature"]
+        RECV["Receiver recomputes the HMAC<br/>and checks the timestamp"]
+        WRK --> LOAD2 --> DEC --> SSRF --> SIGN --> SEND --> RECV
+    end
+    PUB --> WRK
+    PGE -.->|"read"| LOAD2
+    SHOW2 -.->|"the receiver keeps its own copy"| RECV
+
+    classDef built fill:#d1fae5,stroke:#059669,color:#064e3b
+    classDef planned fill:#fef3c7,stroke:#d97706,color:#78350f,stroke-dasharray:5 5
+    classDef store fill:#dbeafe,stroke:#2563eb,color:#1e3a8a
+    class MKEY,GKEY,HKEY,SHOW1,MEP,GSEC,ESEC,SHOW2,CALL,SHAPE,CACHE,LOAD,HASH,ACTIVE,CTX,ROLE,VALID,RATE,IDEM,PUB,E401,E403,E400,E429,E409,D200,OK built
+    class ADM,APPC,WRK,LOAD2,DEC,SSRF,SIGN,SEND,RECV planned
+    class PGK,PGE store
+```
+
+How to read it:
+
+1. **Part A runs once.** A person (admin) creates an API key. We store only its **hash** and its public **prefix**, and show the full key once. A webhook endpoint creates a `whsec_` secret. We store it **encrypted** (we need it back later to sign) and show it once.
+2. **Part B runs on every event.** The key's shape is checked, then the key is looked up (cache first), the hash is compared, and only then do the role, the body check, the rate limit and idempotency run. Every failure on the key itself gives the same 401.
+3. **Part C runs after we accept an event.** A worker decrypts the stored secret, signs the body, and calls the customer's URL. The receiver, which holds its own copy of the secret, recomputes the signature to check it.
+
+Why part A stores the two secrets differently: the API key is only ever **checked**, so a one-way hash is enough. The webhook secret must be **used** to sign, so it has to be recoverable, which means encryption.
 
 ---
 

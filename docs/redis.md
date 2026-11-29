@@ -94,8 +94,8 @@ Client ── Bearer API key ──►
   3. Idempotency begin      (Redis SET NX)         ✅* Fresh / InProgress / Duplicate
         Duplicate  → 200 with the original eventId   (stop here)
         InProgress → 409                             (stop here)
-  4. Find matching endpoints (Postgres + cache)    🕐
-  5. Publish to Kafka       (wait for broker ack)  🕐
+  4. Find matching endpoints (Postgres + cache)    ✅
+  5. Publish to Kafka       (wait for broker ack)  ✅
   6a. Success  → idempotency complete(eventId) → 202 Accepted
   6b. Failure  → idempotency abandon()         → 503 (client may retry)
 ```
@@ -104,7 +104,7 @@ Client ── Bearer API key ──►
 
 **Why `abandon()` on failure matters:** if publishing fails and we kept the key, the client's retry would be treated as a duplicate and the event would be silently lost. Deleting the key lets the retry go through.
 
-\* The store is built and tested, but `EventController` does not call it yet. Wiring it in is the Day 10 ingest service 🕐.
+\* Wired in by `IngestEventService`. The Kafka publish (step 5) and the endpoint lookup (step 4) are built too; the delivery worker that reads Kafka is Week 3 🕐.
 
 ---
 
@@ -241,8 +241,8 @@ The client sends a header `Idempotency-Key: abc-123`. We remember that key for 2
 | [`IdempotencyStore`](../src/main/java/com/pulseguard/backend/port/IdempotencyStore.java) | The interface (a "port"): `begin`, `complete`, `abandon` | ✅ |
 | [`IdempotencyResult`](../src/main/java/com/pulseguard/backend/port/IdempotencyResult.java) | The 3 outcomes: `Fresh`, `InProgress`, `Duplicate(eventId)` | ✅ |
 | [`RedisIdempotencyStore`](../src/main/java/com/pulseguard/backend/redis/RedisIdempotencyStore.java) | The Redis implementation | ✅ |
-| `IngestEventService` (calls it in order) | Orchestrates rate limit, idempotency, publish | 🕐 Day 10 |
-| `EventController` mapping outcomes to 200 / 202 / 409 | The `Idempotency-Key` header is already accepted ([`EventController`](../src/main/java/com/pulseguard/backend/controller/EventController.java#L20)), but not used yet | 🕐 Day 10 |
+| [`IngestEventService`](../src/main/java/com/pulseguard/backend/service/IngestEventService.java) | Calls it in order: rate limit, idempotency, publish, complete or abandon | ✅ |
+| [`EventController`](../src/main/java/com/pulseguard/backend/controller/EventController.java) | Maps the outcome to 200 (duplicate) / 202 (new) / 409 (in progress) | ✅ |
 
 **Why an interface (port)?** The rest of the app depends on `IdempotencyStore`, not on Redis. Tests can use a fake, and the Postgres fallback can be added later without touching callers. This is the "ports and adapters" idea from the [LLD](LLD.md).
 
@@ -303,17 +303,22 @@ Every small decision, and why:
 | **`Boolean.TRUE.equals(claimed)`** | `setIfAbsent` can return `null` in some modes; this is null safe. |
 | **`complete` overwrites** with the long TTL | Switches from the short lock lifetime to the 24 h result lifetime. |
 
-### How the controller will use it 🕐
+### How it is used ✅
+
+[`IngestEventService.ingest`](../src/main/java/com/pulseguard/backend/service/IngestEventService.java), simplified:
 
 ```java
-switch (idempotency.begin(auth.tenantId(), idemKey)) {
-    case Duplicate d  -> return 200 with d.originalEventId(), duplicate=true
-    case InProgress i -> throw 409
-    case Fresh f      -> { /* continue */ }
-}
-try { publish to Kafka; idempotency.complete(tenant, key, eventId); return 202; }
-catch (Exception e) { idempotency.abandon(tenant, key); throw 503; }
+// only when the client sent an Idempotency-Key
+claim = idempotency.begin(tenant, key);
+Duplicate -> return 200 with the original eventId, duplicate=true
+InProgress -> throw 409
+Fresh -> continue
+try { publish to Kafka and wait for the acks }
+catch (RuntimeException e) { idempotency.abandon(tenant, key); throw e; }   // 503 for a Kafka failure
+idempotency.complete(tenant, key, eventId);                                 // then 202
 ```
+
+Edge cases handled there: Redis down during `begin` gives 503 (we can't tell if it's a duplicate, so we don't guess); `complete` failing after a successful publish is logged but the client still gets its 202; `abandon` failing never hides the original error.
 
 ### Limits you should admit
 
@@ -424,7 +429,7 @@ Notice request 4 was **not recorded**, so being blocked doesn't push your own re
 | Client keeps retrying while blocked | Blocked requests aren't recorded, so the block can't be extended |
 | Tenant limit changed in the database | New limit applies after the API key cache refreshes (up to 60 s) |
 | Redis restarts and loses data | All windows reset, so tenants briefly get a fresh budget |
-| Redis unreachable | Today the request fails (500). Planned: fail open with a local limiter 🕐 |
+| Redis unreachable | Fail open: the in-memory fallback limiter decides (✅). With an `Idempotency-Key`, the request gets 503 instead, because we can't check for duplicates |
 
 **Known limits of this approach:**
 
@@ -457,9 +462,15 @@ Accepted requests (202) carry `X-RateLimit-Remaining: <n>` so clients can slow d
 
 Small details: a malformed body is rejected (400) **before** the limiter runs, so bad requests don't use up quota. A change to `tenant.rate_per_minute` takes up to 60 s to apply, because of the key cache.
 
-### Failure policy: fail open 🕐
+### Failure policy: fail open ✅
 
-If Redis is down, do we reject everyone (fail closed) or accept (fail open)? For an ingest API, **losing a customer's event is worse than briefly over-admitting**, so the plan is fail open with a small local in-memory fallback limiter (`ResilientRateLimiter`, Day 10 🕐). **Today there is no fallback**: if Redis is down, the call times out after 200 ms and the request fails with a 500.
+If Redis is down, do we reject everyone (fail closed) or accept (fail open)? For an ingest API, **losing a customer's event is worse than briefly over-admitting**, so we fail open. [`ResilientRateLimiter`](../src/main/java/com/pulseguard/backend/redis/ResilientRateLimiter.java) is the limiter the rest of the app uses (`@Primary`):
+
+1. It tries [`RedisSlidingWindowLimiter`](../src/main/java/com/pulseguard/backend/redis/RedisSlidingWindowLimiter.java).
+2. If that throws (Redis down or slow, the call times out after 200 ms), it uses [`InMemoryRateLimiter`](../src/main/java/com/pulseguard/backend/redis/InMemoryRateLimiter.java): the same sliding window, kept in this server's memory.
+3. It logs once when it switches, logs once when Redis is back, and counts every fallback in the metric `pulseguard.ratelimiter.fallback`.
+
+Limit of the fallback: each server only sees its own requests, so with N servers a tenant can send up to N times its limit while Redis is down.
 
 ---
 
@@ -494,8 +505,8 @@ Planned files: `RedisBreakerStore` + Lua 🕐.
 
 | Feature | Plan | Today |
 |---|---|---|
-| Idempotency | Fall back to a Postgres unique index on `(tenant_id, idempotency_key)` 🕐 | No fallback yet: the call times out after 200 ms and throws an exception |
-| Rate limit | Fail open with a local limiter (`ResilientRateLimiter`) 🕐 | No fallback yet: a Redis outage makes `POST /events` fail with a 500 |
+| Idempotency | Fall back to a Postgres unique index on `(tenant_id, idempotency_key)` 🕐 | No fallback: `begin` fails after 200 ms and the request gets **503** (retry with the same key). Requests without an `Idempotency-Key` are unaffected |
+| Rate limit | Fail open with a local limiter (`ResilientRateLimiter`) ✅ | Built: requests keep flowing, limited per server |
 | Circuit breaker | Per-instance fallback 🕐 | Not built |
 | Auth (API keys) | Not affected: uses Caffeine + Postgres | ✅ unaffected |
 
@@ -517,12 +528,12 @@ Why this matters: Redis is a dependency of the hot path, so the **timeouts are s
 | [`redis/RedisIdempotencyStore`](../src/main/java/com/pulseguard/backend/redis/RedisIdempotencyStore.java) | Redis implementation | ✅ |
 | [`test/.../RedisIdempotencyStoreTest`](../src/test/java/com/pulseguard/backend/redis/RedisIdempotencyStoreTest.java) | 7 tests with a real Redis (Docker) | ✅ written; needs Docker to run |
 | [`test/.../RedisIdempotencyStoreUnitTest`](../src/test/java/com/pulseguard/backend/redis/RedisIdempotencyStoreUnitTest.java) | 7 tests with a fake Redis, no Docker | ✅ passing |
-| `IngestEventService` (rate limit → idempotency → publish → complete/abandon) | Wires everything | 🕐 Day 10 |
+| [`service/IngestEventService`](../src/main/java/com/pulseguard/backend/service/IngestEventService.java) (rate limit → idempotency → publish → complete/abandon) | Wires everything | ✅ |
 | [`port/RateLimiter`](../src/main/java/com/pulseguard/backend/port/RateLimiter.java), [`port/RateLimitDecision`](../src/main/java/com/pulseguard/backend/port/RateLimitDecision.java) | Rate limiter interface and answer | ✅ |
 | [`redis/RedisSlidingWindowLimiter`](../src/main/java/com/pulseguard/backend/redis/RedisSlidingWindowLimiter.java), [`scripts/rate_limit.lua`](../src/main/resources/scripts/rate_limit.lua) | Redis implementation and the atomic script | ✅ |
 | [`exception/RateLimitedException`](../src/main/java/com/pulseguard/backend/exception/RateLimitedException.java) and its 429 handler | `429` + `Retry-After` + `X-RateLimit-Remaining` | ✅ |
 | [`test/.../RedisSlidingWindowLimiterTest`](../src/test/java/com/pulseguard/backend/redis/RedisSlidingWindowLimiterTest.java) | 8 tests including 1000 parallel calls | ✅ written; needs Docker to run |
-| `redis/ResilientRateLimiter` | Fail-open decorator | 🕐 Day 10 |
+| [`redis/ResilientRateLimiter`](../src/main/java/com/pulseguard/backend/redis/ResilientRateLimiter.java), [`redis/InMemoryRateLimiter`](../src/main/java/com/pulseguard/backend/redis/InMemoryRateLimiter.java) | Fail-open decorator and its local fallback | ✅ |
 | `redis/RedisBreakerStore` + Lua | Circuit breaker state | 🕐 Day 18 |
 | Postgres unique-index fallback for idempotency | Hard guarantee and Redis-down fallback | 🕐 |
 
@@ -558,7 +569,7 @@ Run: `./mvnw test -Dtest=RedisIdempotencyStoreTest` (Docker Desktop running) and
 | Lua for check-then-change | Atomic across servers | Lua scripts are harder to test and debug |
 | No persistence (disposable data) | Simpler, faster | After a Redis restart, some keys are forgotten (idempotency window resets) |
 | Redis `TIME` inside the script, not each server's clock | One clock for everyone | Needs Redis 5+ (we run 7) |
-| Fail open for the rate limiter 🕐 | Never lose a customer's event | May briefly allow more than the limit |
+| Fail open for the rate limiter ✅ | Never lose a customer's event | May briefly allow more than the limit |
 | Spring Boot auto-configured client | Less code | Settings come from properties only |
 
 ---
@@ -567,9 +578,9 @@ Run: `./mvnw test -Dtest=RedisIdempotencyStoreTest` (Docker Desktop running) and
 
 Say these first, before an interviewer finds them.
 
-1. **Not wired in yet.** `EventController` returns 202 without calling `IdempotencyStore`. Right now Redis holds no real data until Day 10 🕐.
-2. **No fallback when Redis is down** (the Postgres unique index and the local limiter are planned, not built) 🕐.
-3. **Circuit breaker is not built** 🕐. The rate limiter is built, but has no Redis-down fallback yet 🕐.
+1. **Events are accepted and queued, but nothing delivers them yet.** The Kafka messages are produced; the worker that reads them and calls the customer's URL is Week 3 🕐.
+2. **Idempotency has no Redis-down fallback.** With an `Idempotency-Key` and Redis down the request gets 503. The Postgres unique-index fallback is planned, not built 🕐.
+3. **Circuit breaker is not built** 🕐. The rate limiter is built and fails open.
 4. **Marker theft after TTL** (see [section 8](#limits-you-should-admit)): an owner token plus a Lua script would fix it 🕐.
 5. **Single Redis node.** No Sentinel or Cluster; the HLD describes them for production. With Cluster, keys that a Lua script touches together must share a hash tag like `{tenant}`.
 6. **No memory limit or eviction policy set.** We rely on TTLs. Production should set `maxmemory` and a policy.
@@ -617,7 +628,7 @@ HINCRBY cb:ep1 failures 1
 HGETALL cb:ep1
 ```
 
-**D. See what our code creates** (after Day 10, or while running `RedisIdempotencyStoreTest` against your dev Redis):
+**D. See what our code creates** (send an event with an `Idempotency-Key` first):
 
 ```
 SCAN 0 MATCH idem:*
@@ -654,7 +665,7 @@ Show the 20-thread test ([`manyRequestsAtTheSameTimeOnlyOneIsFresh`](../src/test
 The rate limiter is already built (sorted set + Lua, atomic, unique members, 429 with `Retry-After`); the fail-open fallback and the shared circuit breaker are designed but not built. Say that clearly.
 
 **19:00 - 20:00 · Gaps**
-Not wired in yet, no fallback when Redis is down, single node, no auth/TLS. End with what you would do first: wire it in the ingest service and add the Postgres unique index backstop.
+Idempotency has no Postgres fallback (503 when Redis is down), the in-memory rate limit fallback is per server, single Redis node, no auth/TLS. End with what you would do first: add the Postgres unique index backstop.
 
 ---
 

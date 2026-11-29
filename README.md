@@ -114,4 +114,5 @@ flowchart LR
 - [Things to learn](docs/things_to_learn.md) — cursor pagination, encryption, API keys, Spring Security, caching (with flows).
 - [Security and auth](docs/security_and_auth.md) — full authentication and authorization story, special cases, and an interview script.
 - [Redis](docs/redis.md) — what Redis does here, Docker setup, commands, idempotency (built), rate limiter and circuit breaker (planned), interview script.
+- [Kafka](docs/kafka.md) — why Kafka, where it sits in the flow, topics and keys, the producer (built), the consumer, retries and DLQ (planned), interview script.
 - [Work progress](docs/work_progress.md) — the day-by-day plan and what is done.

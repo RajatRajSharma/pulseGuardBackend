@@ -114,15 +114,15 @@ Goal: `POST /api/v1/events` authenticates, rate-limits, dedupes, publishes to Ka
 
 ### Day 9 — Kafka producer
 - [ ] Learn: topic, partition, key, offset, acks (read Kafka docs intro)
-- [ ] Create `webhook-events` topic config, write `DeliveryMessage` record (LLD §4)
-- [ ] Write `EventProducer` / `KafkaEventPublisher` yourself: key = `endpointId`, `acks=all`, wait for ack
-- [ ] **(AI)** Producer config tuning (idempotent producer, retries, linger) with explanation
+- ✅ Create `webhook-events` topic config, write `DeliveryMessage` record (LLD §4)
+- ✅ Write `EventProducer` / `KafkaEventPublisher` yourself: key = `endpointId`, `acks=all`, wait for ack
+- ✅ **(AI)** Producer config tuning (idempotent producer, retries, linger) with explanation
 - [ ] Inspect messages with `kafka-console-consumer`
 - Learned / Stuck: 
 
 ### Day 10 — Wire ingest + week review
-- [ ] Write `IngestEventService.ingest` (LLD §5.2): rate limit → idempotency → fan-out publish → complete/abandon
-- [ ] Endpoint matching by event type (+ **(AI)** Caffeine cache with invalidation on endpoint CRUD)
+- ✅ Write `IngestEventService.ingest` (LLD §5.2): rate limit → idempotency → fan-out publish → complete/abandon
+- ✅ Endpoint matching by event type (+ **(AI)** Caffeine cache with invalidation on endpoint CRUD)
 - [ ] End-to-end manual test with curl: 202, 200 duplicate, 429, 401
 - [ ] **(AI)** Week 2 review + write the `ResilientRateLimiter` decorator (Redis down → fail-open) after I understand why
 - Learned / Stuck: 

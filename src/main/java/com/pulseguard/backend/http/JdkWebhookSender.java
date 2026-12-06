@@ -11,6 +11,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.Map;
 
 /** Sends webhooks with the JDK {@link HttpClient}. */
 public class JdkWebhookSender implements WebhookSender {
@@ -28,17 +29,20 @@ public class JdkWebhookSender implements WebhookSender {
     }
 
     @Override
-    public DeliveryOutcome send(DeliveryMessage message, Endpoint endpoint) {
+    public DeliveryOutcome send(DeliveryMessage message, Endpoint endpoint, Map<String, String> extraHeaders) {
         long start = System.nanoTime();
         try {
-            HttpRequest request = HttpRequest.newBuilder(URI.create(endpoint.getUrl()))
+            HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(endpoint.getUrl()))
                     .timeout(requestTimeout)
                     .header("Content-Type", "application/json")
                     .header("User-Agent", "PulseGuard/1.0")
+                    .header("X-PulseGuard-Event-Id", message.eventId().toString())
                     .header("X-PulseGuard-Delivery-Id", message.deliveryId().toString())
                     .header("X-PulseGuard-Event-Type", message.eventType())
-                    .POST(HttpRequest.BodyPublishers.ofString(message.payloadJson()))
-                    .build();
+                    .header("X-PulseGuard-Attempt", String.valueOf(message.attempt()))
+                    .POST(HttpRequest.BodyPublishers.ofString(message.payloadJson()));
+            extraHeaders.forEach(builder::header);
+            HttpRequest request = builder.build();
             // The body is never read, so drop it; only the status and headers matter.
             HttpResponse<Void> response = client.send(request, HttpResponse.BodyHandlers.discarding());
             long latencyMs = Duration.ofNanos(System.nanoTime() - start).toMillis();

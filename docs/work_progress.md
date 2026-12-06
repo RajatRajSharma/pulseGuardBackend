@@ -149,9 +149,9 @@ Goal: messages are consumed, signed, POSTed to receivers on Virtual Threads, att
 
 ### Day 12 — HMAC signing
 - [ ] Read how Stripe signs webhooks (header `t=…,v1=…`)
-- [ ] Write `HmacSigner` yourself with `javax.crypto.Mac`; unit test with fixed vectors
-- [ ] `SigningWebhookSender` decorator
-- [ ] **(AI)** Write a tiny receiver-side verify example (for docs/demo) including timestamp tolerance
+- ✅ Write `HmacSigner` yourself with `javax.crypto.Mac`; unit test with fixed vectors
+- ✅ `SigningWebhookSender` decorator
+- ✅ **(AI)** Write a tiny receiver-side verify example (for docs/demo) including timestamp tolerance
 - Learned / Stuck: 
 
 ### Day 13 — Kafka consumer (simple, manual commit)

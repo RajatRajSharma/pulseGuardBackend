@@ -1,12 +1,16 @@
 package com.pulseguard.backend.config;
 
 import com.pulseguard.backend.http.JdkWebhookSender;
+import com.pulseguard.backend.http.SigningWebhookSender;
 import com.pulseguard.backend.port.WebhookSender;
+import com.pulseguard.backend.security.HmacSigner;
+import com.pulseguard.backend.security.SecretCipher;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 import java.net.http.HttpClient;
+import java.time.Clock;
 import java.time.Duration;
 
 @Configuration
@@ -22,8 +26,17 @@ public class WebhookSenderConfig {
     }
 
     @Bean
+    Clock clock() {
+        return Clock.systemUTC();
+    }
+
+    /** The sender the rest of the app uses: signing wraps the plain HTTP sender. */
+    @Bean
     WebhookSender webhookSender(HttpClient webhookHttpClient,
-                                @Value("${pulseguard.delivery.request-timeout:5s}") Duration requestTimeout) {
-        return new JdkWebhookSender(webhookHttpClient, requestTimeout);
+                                @Value("${pulseguard.delivery.request-timeout:5s}") Duration requestTimeout,
+                                SecretCipher secretCipher,
+                                Clock clock) {
+        WebhookSender http = new JdkWebhookSender(webhookHttpClient, requestTimeout);
+        return new SigningWebhookSender(http, new HmacSigner(), secretCipher, clock);
     }
 }

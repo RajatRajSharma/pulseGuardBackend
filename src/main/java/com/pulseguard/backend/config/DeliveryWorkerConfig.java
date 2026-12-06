@@ -1,6 +1,8 @@
 package com.pulseguard.backend.config;
 
 import com.pulseguard.backend.delivery.DeliveryDispatcher;
+import com.pulseguard.backend.delivery.ExponentialTierPolicy;
+import com.pulseguard.backend.delivery.RetryPolicy;
 import com.pulseguard.backend.kafka.DeliveryPollLoop;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.springframework.beans.factory.annotation.Value;
@@ -9,10 +11,17 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.kafka.core.ConsumerFactory;
 import tools.jackson.databind.ObjectMapper;
 
+import java.time.Clock;
 import java.time.Duration;
+import java.util.concurrent.ThreadLocalRandom;
 
 @Configuration
 public class DeliveryWorkerConfig {
+
+    @Bean
+    RetryPolicy retryPolicy(Clock clock, @Value("${pulseguard.delivery.retry.max-attempts:5}") int maxAttempts) {
+        return new ExponentialTierPolicy(clock, maxAttempts, () -> ThreadLocalRandom.current().nextDouble());
+    }
 
     @Bean
     @SuppressWarnings("unchecked")

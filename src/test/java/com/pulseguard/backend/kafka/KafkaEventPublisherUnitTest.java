@@ -52,6 +52,17 @@ class KafkaEventPublisherUnitTest {
 
     @Test
     @SuppressWarnings("unchecked")
+    void publishToSendsToTheGivenTopicWithTheEndpointIdAsKey() {
+        when(kafka.send(anyString(), anyString(), anyString()))
+                .thenReturn(CompletableFuture.completedFuture(mock(SendResult.class)));
+
+        publisher.publishTo(KafkaTopicConfig.RETRY_1M, message).join();
+
+        verify(kafka).send(eq(KafkaTopicConfig.RETRY_1M), eq(message.endpointId().toString()), anyString());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     void theJsonKeepsEveryFieldAndThePayloadTextExactly() {
         when(kafka.send(anyString(), anyString(), anyString()))
                 .thenReturn(CompletableFuture.completedFuture(mock(SendResult.class)));

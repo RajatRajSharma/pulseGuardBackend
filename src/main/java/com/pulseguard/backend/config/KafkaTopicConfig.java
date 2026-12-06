@@ -9,6 +9,10 @@ import org.springframework.kafka.config.TopicBuilder;
 public class KafkaTopicConfig {
 
     public static final String WEBHOOK_EVENTS = "webhook-events";
+    public static final String RETRY_5S = "webhook-retry-5s";
+    public static final String RETRY_1M = "webhook-retry-1m";
+    public static final String RETRY_10M = "webhook-retry-10m";
+    public static final String RETRY_1H = "webhook-retry-1h";
 
     /**
      * Spring creates this topic at startup if it does not exist.
@@ -22,5 +26,27 @@ public class KafkaTopicConfig {
                 .partitions(6)
                 .replicas(1)
                 .build();
+    }
+
+    // One topic per wait time, so a long wait never holds up a short one. Fewer partitions than the main topic
+    // because retries are a small share of the traffic. The key is still the endpoint id.
+    @Bean
+    NewTopic retry5sTopic() {
+        return TopicBuilder.name(RETRY_5S).partitions(3).replicas(1).build();
+    }
+
+    @Bean
+    NewTopic retry1mTopic() {
+        return TopicBuilder.name(RETRY_1M).partitions(3).replicas(1).build();
+    }
+
+    @Bean
+    NewTopic retry10mTopic() {
+        return TopicBuilder.name(RETRY_10M).partitions(3).replicas(1).build();
+    }
+
+    @Bean
+    NewTopic retry1hTopic() {
+        return TopicBuilder.name(RETRY_1H).partitions(3).replicas(1).build();
     }
 }

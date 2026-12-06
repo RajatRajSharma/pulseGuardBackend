@@ -2,6 +2,7 @@ package com.pulseguard.backend.delivery;
 
 import com.pulseguard.backend.entity.Endpoint;
 import com.pulseguard.backend.entity.EndpointState;
+import com.pulseguard.backend.port.RetryPublisher;
 import com.pulseguard.backend.port.WebhookSender;
 import com.pulseguard.backend.repository.DeliveryRepository;
 import com.pulseguard.backend.repository.EndpointRepository;
@@ -10,6 +11,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -37,16 +39,21 @@ public class DeliveryDispatcher {
     private final EndpointRepository endpoints;
     private final WebhookSender sender;
     private final DeliveryRepository deliveries;
+    private final RetryPolicy retryPolicy;
+    private final RetryPublisher retryPublisher;
     private final Semaphore global;
     // One virtual thread per task. Virtual threads are not pooled: creating one costs about as much as creating an object.
     private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
     private final Map<UUID, Gate> gates = new ConcurrentHashMap<>();
 
     public DeliveryDispatcher(EndpointRepository endpoints, WebhookSender sender, DeliveryRepository deliveries,
+                              RetryPolicy retryPolicy, RetryPublisher retryPublisher,
                               @Value("${pulseguard.delivery.max-in-flight:5000}") int maxInFlight) {
         this.endpoints = endpoints;
         this.sender = sender;
         this.deliveries = deliveries;
+        this.retryPolicy = retryPolicy;
+        this.retryPublisher = retryPublisher;
         this.global = new Semaphore(maxInFlight, true);
     }
 
@@ -59,7 +66,26 @@ public class DeliveryDispatcher {
     }
 
     private void process(DeliveryMessage message) {
-        deliveries.record(message, deliver(message));
+        DeliveryOutcome outcome = deliver(message);
+        if (!(outcome instanceof DeliveryOutcome.Retryable retryable)) {
+            deliveries.record(message, outcome);
+            return;
+        }
+
+        Optional<RetryDecision> decision = retryPolicy.next(message.attempt(), retryable);
+        if (decision.isEmpty()) {
+            // No attempts left: the delivery ends as failed for good.
+            int status = retryable.status() == null ? 0 : retryable.status();
+            deliveries.record(message, new DeliveryOutcome.Permanent(status,
+                    "retries exhausted after " + message.attempt() + " attempts: " + retryable.reason()));
+            return;
+        }
+
+        // Save the failed attempt first, then queue the retry. If queueing fails, the future fails and the whole
+        // message is tried again later: the receiver may get it twice, but the retry is never lost.
+        deliveries.record(message, outcome);
+        RetryDecision next = decision.get();
+        retryPublisher.publishTo(next.topic(), message.nextAttempt(next.notBefore())).join();
     }
 
     private DeliveryOutcome deliver(DeliveryMessage message) {

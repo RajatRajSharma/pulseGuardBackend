@@ -190,9 +190,10 @@ Goal: messages are consumed, signed, POSTed to receivers on Virtual Threads, att
 Goal: failures retry with backoff, poison messages land in DLQ, bad endpoints get paused, failed deliveries can be replayed.
 
 ### Day 16 — Retry policy + retry topics
-- [ ] `RetryPolicy` interface + `ExponentialTierPolicy` (5s → 1m → 10m → 1h, jitter, max attempts) + unit test with injected `Clock`
-- [ ] Create `webhook-retry-5s`, `-1m`, `-10m` topics
-- [ ] Route `Retryable` outcome to the right tier with `notBefore`
+- ✅ `RetryPolicy` interface + `ExponentialTierPolicy` (5s → 1m → 10m → 1h, jitter, max attempts) + unit test with injected `Clock`
+- ✅ Create `webhook-retry-5s`, `-1m`, `-10m` topics (and `-1h`, because attempt 4 needs the 1h tier)
+- ✅ Route `Retryable` outcome to the right tier with `notBefore` (`DeliveryDispatcher` + `RetryPublisher`)
+- ✅ Notes on resilience: `docs/resilience.md`
 - Learned / Stuck: 
 
 ### Day 17 — Retry consumer + DLQ

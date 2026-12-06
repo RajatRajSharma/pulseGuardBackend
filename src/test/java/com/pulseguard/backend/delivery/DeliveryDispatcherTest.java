@@ -2,6 +2,7 @@ package com.pulseguard.backend.delivery;
 
 import com.pulseguard.backend.entity.Endpoint;
 import com.pulseguard.backend.entity.EndpointState;
+import com.pulseguard.backend.port.RetryPublisher;
 import com.pulseguard.backend.port.WebhookSender;
 import com.pulseguard.backend.repository.DeliveryRepository;
 import com.pulseguard.backend.repository.EndpointRepository;
@@ -46,8 +47,11 @@ class DeliveryDispatcherTest {
         created.forEach(DeliveryDispatcher::shutdown);
     }
 
+    private final RetryPolicy retryPolicy = mock(RetryPolicy.class);
+    private final RetryPublisher retryPublisher = mock(RetryPublisher.class);
+
     private DeliveryDispatcher dispatcher(WebhookSender sender, int maxInFlight) {
-        DeliveryDispatcher dispatcher = new DeliveryDispatcher(endpoints, sender, deliveries, maxInFlight);
+        DeliveryDispatcher dispatcher = new DeliveryDispatcher(endpoints, sender, deliveries, retryPolicy, retryPublisher, maxInFlight);
         created.add(dispatcher);
         return dispatcher;
     }
@@ -105,6 +109,60 @@ class DeliveryDispatcherTest {
         dispatcher.dispatch(message).join();
 
         verify(deliveries).record(message, outcome);
+    }
+
+    @Test
+    void retryableFailureIsRecordedAndQueuedOnTheChosenTopicWithTheNextAttempt() {
+        Endpoint endpoint = endpoint(5, EndpointState.ACTIVE);
+        DeliveryMessage message = messageFor(endpoint);
+        DeliveryOutcome.Retryable failure = new DeliveryOutcome.Retryable(503, "http 503", null);
+        Instant notBefore = Instant.parse("2026-12-06T10:00:05Z");
+        when(retryPolicy.next(1, failure)).thenReturn(Optional.of(new RetryDecision("webhook-retry-5s", notBefore)));
+        when(retryPublisher.publishTo(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
+
+        dispatcher((m, e, h) -> failure, 100).dispatch(message).join();
+
+        verify(deliveries).record(message, failure);
+        verify(retryPublisher).publishTo("webhook-retry-5s", message.nextAttempt(notBefore));
+        assertThat(message.nextAttempt(notBefore).attempt()).isEqualTo(2);
+        assertThat(message.nextAttempt(notBefore).deliveryId()).isEqualTo(message.deliveryId());
+    }
+
+    @Test
+    void exhaustedRetriesAreRecordedAsPermanentAndNothingIsQueued() {
+        Endpoint endpoint = endpoint(5, EndpointState.ACTIVE);
+        DeliveryMessage message = messageFor(endpoint);
+        DeliveryOutcome.Retryable failure = new DeliveryOutcome.Retryable(503, "http 503", null);
+        when(retryPolicy.next(1, failure)).thenReturn(Optional.empty());
+
+        dispatcher((m, e, h) -> failure, 100).dispatch(message).join();
+
+        verify(deliveries).record(message, new DeliveryOutcome.Permanent(503, "retries exhausted after 1 attempts: http 503"));
+        verifyNoInteractions(retryPublisher);
+    }
+
+    @Test
+    void failureWithoutAHttpReplyIsRecordedWithStatusZeroWhenExhausted() {
+        Endpoint endpoint = endpoint(5, EndpointState.ACTIVE);
+        DeliveryMessage message = messageFor(endpoint);
+        DeliveryOutcome.Retryable failure = new DeliveryOutcome.Retryable(null, "timeout", null);
+        when(retryPolicy.next(1, failure)).thenReturn(Optional.empty());
+
+        dispatcher((m, e, h) -> failure, 100).dispatch(message).join();
+
+        verify(deliveries).record(message, new DeliveryOutcome.Permanent(0, "retries exhausted after 1 attempts: timeout"));
+    }
+
+    @Test
+    void ifTheRetryCannotBeQueuedTheDispatchFailsSoTheMessageIsNotLost() {
+        Endpoint endpoint = endpoint(5, EndpointState.ACTIVE);
+        DeliveryMessage message = messageFor(endpoint);
+        DeliveryOutcome.Retryable failure = new DeliveryOutcome.Retryable(503, "http 503", null);
+        when(retryPolicy.next(1, failure)).thenReturn(Optional.of(new RetryDecision("webhook-retry-5s", Instant.now())));
+        when(retryPublisher.publishTo(any(), any())).thenReturn(CompletableFuture.failedFuture(new IllegalStateException("broker down")));
+
+        assertThatThrownBy(() -> dispatcher((m, e, h) -> failure, 100).dispatch(message).join())
+                .hasRootCauseMessage("broker down");
     }
 
     @Test

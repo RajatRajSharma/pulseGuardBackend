@@ -40,4 +40,10 @@ public record DeliveryMessage(
         return new DeliveryMessage(CURRENT_SCHEMA_VERSION, eventId, Uuids.v7(), endpointId, tenantId,
                 eventType, payloadJson, 1, now, now, eventId.toString());   // one trace per event
     }
+
+    /** The same job for the next try. Keeps the delivery id, so all attempts belong to one delivery. */
+    public DeliveryMessage nextAttempt(Instant notBefore) {
+        return new DeliveryMessage(schemaVersion, eventId, deliveryId, endpointId, tenantId, eventType,
+                payloadJson, attempt + 1, createdAt, notBefore, traceId);
+    }
 }

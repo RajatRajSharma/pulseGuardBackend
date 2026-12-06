@@ -22,7 +22,8 @@ import java.util.Map;
 import java.util.TimeZone;
 import java.util.UUID;
 
-@SpringBootTest(properties = "spring.kafka.admin.auto-create=false")   // API tests use a fake publisher: no broker, no topic creation
+// API tests use a fake publisher: no broker, no topic creation, and the delivery consumer stays off
+@SpringBootTest(properties = {"spring.kafka.admin.auto-create=false", "pulseguard.delivery.consumer.enabled=false"})
 @AutoConfigureMockMvc
 @Import({PostgresTestConfig.class, RedisTestConfig.class, FakePublisherConfig.class})
 public abstract class AbstractApiTest {

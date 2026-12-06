@@ -155,10 +155,10 @@ Goal: messages are consumed, signed, POSTed to receivers on Virtual Threads, att
 - Learned / Stuck: 
 
 ### Day 13 — Kafka consumer (simple, manual commit)
-- [ ] Write `DeliveryConsumer` with `enable.auto.commit=false`, process one message at a time first
-- [ ] Persist `Delivery` + `DeliveryAttempt` rows; unique `(delivery_id, attempt_no)` + upsert
+- ✅ Write `DeliveryConsumer` with `enable.auto.commit=false`, process one message at a time first
+- ✅ Persist `Delivery` + `DeliveryAttempt` rows; unique `(delivery_id, attempt_no)` + upsert
 - [ ] End-to-end: curl event → mock receiver receives signed POST → DB rows exist
-- [ ] **(AI)** Explain consumer groups & rebalancing with a diagram of what I just built
+- ✅ **(AI)** Explain consumer groups & rebalancing with a diagram of what I just built
 - Learned / Stuck: 
 
 ### Day 14 — Virtual Threads + bulkheads

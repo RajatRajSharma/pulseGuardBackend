@@ -170,11 +170,17 @@ Goal: messages are consumed, signed, POSTed to receivers on Virtual Threads, att
 - Learned / Stuck: 
 
 ### Day 15 — OffsetTracker + week review
-- [ ] Write `OffsetTracker` (contiguous watermark) yourself — hardest part, take your time
-- [ ] Only the poll thread commits; VTs only `markDone`
-- [ ] Unit test: out-of-order completion never commits past a gap
-- [ ] **(AI)** Rebalance listener (`onPartitionsRevoked`) + backpressure `pause()/resume()` — draft, then I trace through it
-- [ ] **(AI)** Week 3 review
+- ✅ Write `OffsetTracker` (contiguous watermark) yourself — hardest part, take your time
+- ✅ Only the poll thread commits; VTs only `markDone` (`DeliveryPollLoop`)
+- ✅ Unit test: out-of-order completion never commits past a gap (`OffsetTrackerTest`, `DeliveryPollLoopTest`)
+- ✅ **(AI)** Rebalance listener (`onPartitionsRevoked`) + backpressure `pause()/resume()` — draft, then I trace through it
+- ✅ **(AI)** Week 3 review
+- Week 3 review (AI):
+  - Ingest → Kafka → poll thread → virtual threads → persist works as one chain; the old `DeliveryConsumer` / `KafkaConsumerConfig` are replaced by `DeliveryPollLoop` / `DeliveryWorkerConfig`.
+  - Safe by design: only the poll thread touches the `Consumer`; delivery threads only call `markDone`; a failed save is retried and never marks the offset done; unreadable messages are skipped so they cannot block a partition.
+  - Rebalance: revoked partitions are drained (bounded by `drain-timeout`) and committed before they move; lost partitions are only forgotten.
+  - Backpressure: pause at 1000 unfinished, resume at 500; polling continues while paused so the group keeps the member.
+  - Open items: Day 13 end-to-end curl test and Day 14 JEP 444 reading are still unchecked; the Docker-based tests (73) could not run because Docker Desktop was off, so re-run `./mvnw test` with Docker up.
 - Learned / Stuck: 
 
 ---

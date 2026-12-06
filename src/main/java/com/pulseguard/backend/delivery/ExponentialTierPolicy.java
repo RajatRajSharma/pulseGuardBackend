@@ -39,6 +39,18 @@ public class ExponentialTierPolicy implements RetryPolicy {
     }
 
     @Override
+    public RetryDecision defer() {
+        // One minute is the breaker's first cooldown. A longer cooldown just means the message comes back and is parked again.
+        Tier tier = TIERS.get(1);
+        return new RetryDecision(tier.topic(), clock.instant().plus(jitter(tier.delay())));
+    }
+
+    private Duration jitter(Duration wait) {
+        double factor = 1 - JITTER + 2 * JITTER * random.getAsDouble();   // 0.8 to 1.2
+        return Duration.ofMillis(Math.round(wait.toMillis() * factor));
+    }
+
+    @Override
     public Optional<RetryDecision> next(int attemptJustFailed, DeliveryOutcome.Retryable cause) {
         if (attemptJustFailed >= maxAttempts) {
             return Optional.empty();
@@ -50,9 +62,6 @@ public class ExponentialTierPolicy implements RetryPolicy {
         if (cause.retryAfterHint() != null && cause.retryAfterHint().compareTo(wait) > 0) {
             wait = cause.retryAfterHint();
         }
-        double factor = 1 - JITTER + 2 * JITTER * random.getAsDouble();   // 0.8 to 1.2
-        Duration jittered = Duration.ofMillis(Math.round(wait.toMillis() * factor));
-
-        return Optional.of(new RetryDecision(tier.topic(), clock.instant().plus(jittered)));
+        return Optional.of(new RetryDecision(tier.topic(), clock.instant().plus(jitter(wait))));
     }
 }

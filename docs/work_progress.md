@@ -205,10 +205,18 @@ Goal: failures retry with backoff, poison messages land in DLQ, bad endpoints ge
 - Learned / Stuck: 
 
 ### Day 18 — Circuit breaker (Redis Lua)
-- [ ] Read LLD §7.6 state diagram first
-- [ ] Write `RedisBreakerStore` + Lua (`recordFailure`, `tryAcquire`, `recordSuccess`) yourself
-- [ ] Single-probe test: N workers race at HALF_OPEN → exactly one gets PROBE
-- [ ] **(AI)** Review atomicity of the Lua script
+- ✅ Read LLD §7.6 state diagram first
+- ✅ Write `RedisBreakerStore` + Lua (`recordFailure`, `tryAcquire`, `recordSuccess`) yourself — three scripts in `src/main/resources/scripts/breaker_*.lua`, wired into `DeliveryDispatcher`
+- ✅ Single-probe test: N workers race at HALF_OPEN → exactly one gets PROBE (`RedisBreakerStoreTest`, 50 racing threads; needs Docker, so it has NOT been run yet)
+- ✅ **(AI)** Review atomicity of the Lua script
+- Review notes (AI):
+  - Every script is one Redis step, and each reads `TIME` inside Redis, so the clocks of the workers do not matter. The check that decides the probe and the change `OPEN → HALF_OPEN` are in the same script, so two workers cannot both become the probe.
+  - A probe whose worker crashed would leave the breaker `HALF_OPEN` forever; the acquire script lets a new probe start after `probe-timeout`.
+  - Late results of calls that started before the breaker opened are ignored while it is `OPEN` (a late success must not close it; a late failure must not extend it).
+  - A refused call is parked with the same attempt number and writes no attempt row, so an outage cannot use up the retry budget.
+  - A 4xx counts as reachable, a 5xx/timeout as a failure; an exception from the sender counts as a failure so a probe cannot get stuck.
+  - Redis down: the store fails open (every call allowed).
+  - Checked by running the three scripts in a real Lua runtime against a small fake Redis (33 checks: threshold, cooldown doubling and cap, one probe, probe timeout, late results, reset). The real-Redis test still has to be run once Docker is up: `./mvnw test -Dtest=RedisBreakerStoreTest`.
 - Learned / Stuck: 
 
 ### Day 19 — SSRF guard + endpoint states

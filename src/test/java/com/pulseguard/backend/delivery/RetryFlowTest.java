@@ -3,6 +3,8 @@ package com.pulseguard.backend.delivery;
 import com.pulseguard.backend.config.KafkaTopicConfig;
 import com.pulseguard.backend.entity.Endpoint;
 import com.pulseguard.backend.entity.EndpointState;
+import com.pulseguard.backend.port.BreakerPermit;
+import com.pulseguard.backend.port.BreakerStore;
 import com.pulseguard.backend.port.RetryPublisher;
 import com.pulseguard.backend.port.WebhookSender;
 import com.pulseguard.backend.repository.DeliveryRepository;
@@ -70,7 +72,9 @@ class RetryFlowTest {
     /** Random 0.5 means no jitter, so the times in the assertions are exact. */
     private void start(WebhookSender sender, int maxAttempts, Clock clock) {
         RetryPolicy policy = new ExponentialTierPolicy(clock, maxAttempts, () -> 0.5);
-        dispatcher = new DeliveryDispatcher(endpoints, sender, deliveries, policy, publisher, 100);
+        BreakerStore breaker = mock(BreakerStore.class);
+        when(breaker.tryAcquire(any())).thenReturn(BreakerPermit.ALLOW);
+        dispatcher = new DeliveryDispatcher(endpoints, sender, deliveries, policy, publisher, breaker, 100);
     }
 
     private DeliveryMessage first() {

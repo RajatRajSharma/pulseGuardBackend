@@ -1,5 +1,6 @@
 package com.pulseguard.backend.config;
 
+import com.pulseguard.backend.redis.BreakerSettings;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Configuration;
 
@@ -9,6 +10,6 @@ import org.springframework.context.annotation.Configuration;
  * This class only registers our own Redis-related settings.
  */
 @Configuration
-@EnableConfigurationProperties(IdempotencyProperties.class)
+@EnableConfigurationProperties({IdempotencyProperties.class, BreakerSettings.class})
 public class RedisConfig {
 }

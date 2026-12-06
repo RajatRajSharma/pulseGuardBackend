@@ -41,6 +41,12 @@ public record DeliveryMessage(
                 eventType, payloadJson, 1, now, now, eventId.toString());   // one trace per event
     }
 
+    /** The same job, same attempt number, to be tried later. Used when the attempt did not happen. */
+    public DeliveryMessage deferred(Instant notBefore) {
+        return new DeliveryMessage(schemaVersion, eventId, deliveryId, endpointId, tenantId, eventType,
+                payloadJson, attempt, createdAt, notBefore, traceId);
+    }
+
     /** The same job for the next try. Keeps the delivery id, so all attempts belong to one delivery. */
     public DeliveryMessage nextAttempt(Instant notBefore) {
         return new DeliveryMessage(schemaVersion, eventId, deliveryId, endpointId, tenantId, eventType,

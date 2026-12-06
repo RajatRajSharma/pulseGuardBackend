@@ -3,6 +3,8 @@ package com.pulseguard.backend.delivery;
 import com.pulseguard.backend.config.KafkaTopicConfig;
 import com.pulseguard.backend.entity.Endpoint;
 import com.pulseguard.backend.entity.EndpointState;
+import com.pulseguard.backend.port.BreakerPermit;
+import com.pulseguard.backend.port.BreakerStore;
 import com.pulseguard.backend.port.RetryPublisher;
 import com.pulseguard.backend.port.WebhookSender;
 import com.pulseguard.backend.repository.DeliveryRepository;
@@ -44,6 +46,7 @@ class DeliveryDispatcherTest {
 
     @BeforeEach
     void setUp() {
+        when(breaker.tryAcquire(any())).thenReturn(BreakerPermit.ALLOW);
         when(retryPublisher.publishTo(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
         when(endpoints.findById(any())).thenAnswer(call -> Optional.ofNullable(endpointsById.get(call.<UUID>getArgument(0))));
     }
@@ -55,9 +58,10 @@ class DeliveryDispatcherTest {
 
     private final RetryPolicy retryPolicy = mock(RetryPolicy.class);
     private final RetryPublisher retryPublisher = mock(RetryPublisher.class);
+    private final BreakerStore breaker = mock(BreakerStore.class);
 
     private DeliveryDispatcher dispatcher(WebhookSender sender, int maxInFlight) {
-        DeliveryDispatcher dispatcher = new DeliveryDispatcher(endpoints, sender, deliveries, retryPolicy, retryPublisher, maxInFlight);
+        DeliveryDispatcher dispatcher = new DeliveryDispatcher(endpoints, sender, deliveries, retryPolicy, retryPublisher, breaker, maxInFlight);
         created.add(dispatcher);
         return dispatcher;
     }
@@ -158,6 +162,73 @@ class DeliveryDispatcherTest {
         dispatcher((m, e, h) -> failure, 100).dispatch(message).join();
 
         verify(deliveries).record(message, new DeliveryOutcome.Permanent(0, "retries exhausted after 1 attempts: timeout"));
+    }
+
+    @Test
+    void rejectedByTheBreakerNothingIsSentOrRecordedAndTheSameAttemptIsParked() {
+        Endpoint endpoint = endpoint(5, EndpointState.ACTIVE);
+        DeliveryMessage message = messageFor(endpoint);
+        WebhookSender sender = mock(WebhookSender.class);
+        Instant parkedUntil = Instant.parse("2026-12-08T10:01:00Z");
+        when(breaker.tryAcquire(endpoint.getId())).thenReturn(BreakerPermit.REJECT);
+        when(retryPolicy.defer()).thenReturn(new RetryDecision("webhook-retry-1m", parkedUntil));
+
+        dispatcher(sender, 100).dispatch(message).join();
+
+        verifyNoInteractions(sender);
+        verifyNoInteractions(deliveries);                    // no attempt happened, so no attempt row
+        verify(retryPublisher).publishTo("webhook-retry-1m", message.deferred(parkedUntil));
+        assertThat(message.deferred(parkedUntil).attempt()).isEqualTo(message.attempt());   // no attempt used up
+        verify(breaker, never()).recordFailure(any());
+        verify(breaker, never()).recordSuccess(any());
+    }
+
+    @Test
+    void aRetryableFailureIsReportedToTheBreakerAsAFailure() {
+        Endpoint endpoint = endpoint(5, EndpointState.ACTIVE);
+        DeliveryOutcome.Retryable failure = new DeliveryOutcome.Retryable(503, "http 503", null);
+        when(retryPolicy.next(1, failure)).thenReturn(Optional.empty());
+
+        dispatcher((m, e, h) -> failure, 100).dispatch(messageFor(endpoint)).join();
+
+        verify(breaker).recordFailure(endpoint.getId());
+        verify(breaker, never()).recordSuccess(any());
+    }
+
+    @Test
+    void successAndPermanentFailureAreReportedAsReachable() {
+        Endpoint ok = endpoint(5, EndpointState.ACTIVE);
+        Endpoint rejecting = endpoint(5, EndpointState.ACTIVE);
+
+        dispatcher((m, e, h) -> new DeliveryOutcome.Success(200, 1), 100).dispatch(messageFor(ok)).join();
+        dispatcher((m, e, h) -> new DeliveryOutcome.Permanent(404, "http 404"), 100).dispatch(messageFor(rejecting)).join();
+
+        verify(breaker).recordSuccess(ok.getId());
+        verify(breaker).recordSuccess(rejecting.getId());    // a 404 is an answer: the endpoint is alive
+        verify(breaker, never()).recordFailure(any());
+    }
+
+    @Test
+    void anExceptionFromTheSenderIsReportedAsAFailureSoAProbeCannotGetStuck() {
+        Endpoint endpoint = endpoint(5, EndpointState.ACTIVE);
+        WebhookSender broken = (m, e, h) -> {
+            throw new IllegalStateException("boom");
+        };
+
+        assertThatThrownBy(() -> dispatcher(broken, 100).dispatch(messageFor(endpoint)).join())
+                .hasRootCauseMessage("boom");
+
+        verify(breaker).recordFailure(endpoint.getId());
+    }
+
+    @Test
+    void theBreakerIsNotAskedForAnEndpointThatDoesNotExistOrIsDisabled() {
+        Endpoint disabled = endpoint(5, EndpointState.DISABLED);
+        WebhookSender sender = mock(WebhookSender.class);
+
+        dispatcher(sender, 100).dispatch(messageFor(disabled)).join();
+
+        verifyNoInteractions(breaker);
     }
 
     @Test

@@ -73,6 +73,12 @@ class ExponentialTierPolicyTest {
     }
 
     @Test
+    void deferParksTheMessageOnTheOneMinuteTopicWithJitter() {
+        assertThat(policy(5, 0.5).defer()).isEqualTo(new RetryDecision(KafkaTopicConfig.RETRY_1M, NOW.plusSeconds(60)));
+        assertThat(policy(5, 0.0).defer().notBefore()).isEqualTo(NOW.plusMillis(48_000));
+    }
+
+    @Test
     void afterTheLastTierTheLastTierIsReused() {
         ExponentialTierPolicy policy = policy(10, 0.5);
 

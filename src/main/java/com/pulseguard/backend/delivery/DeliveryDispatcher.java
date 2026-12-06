@@ -3,6 +3,8 @@ package com.pulseguard.backend.delivery;
 import com.pulseguard.backend.config.KafkaTopicConfig;
 import com.pulseguard.backend.entity.Endpoint;
 import com.pulseguard.backend.entity.EndpointState;
+import com.pulseguard.backend.port.BreakerPermit;
+import com.pulseguard.backend.port.BreakerStore;
 import com.pulseguard.backend.port.RetryPublisher;
 import com.pulseguard.backend.port.WebhookSender;
 import com.pulseguard.backend.repository.DeliveryRepository;
@@ -42,19 +44,21 @@ public class DeliveryDispatcher {
     private final DeliveryRepository deliveries;
     private final RetryPolicy retryPolicy;
     private final RetryPublisher retryPublisher;
+    private final BreakerStore breaker;
     private final Semaphore global;
     // One virtual thread per task. Virtual threads are not pooled: creating one costs about as much as creating an object.
     private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
     private final Map<UUID, Gate> gates = new ConcurrentHashMap<>();
 
     public DeliveryDispatcher(EndpointRepository endpoints, WebhookSender sender, DeliveryRepository deliveries,
-                              RetryPolicy retryPolicy, RetryPublisher retryPublisher,
+                              RetryPolicy retryPolicy, RetryPublisher retryPublisher, BreakerStore breaker,
                               @Value("${pulseguard.delivery.max-in-flight:5000}") int maxInFlight) {
         this.endpoints = endpoints;
         this.sender = sender;
         this.deliveries = deliveries;
         this.retryPolicy = retryPolicy;
         this.retryPublisher = retryPublisher;
+        this.breaker = breaker;
         this.global = new Semaphore(maxInFlight, true);
     }
 
@@ -67,7 +71,15 @@ public class DeliveryDispatcher {
     }
 
     private void process(DeliveryMessage message) {
-        DeliveryOutcome outcome = deliver(message);
+        Optional<DeliveryOutcome> result = deliver(message);
+        if (result.isEmpty()) {
+            // The circuit breaker refused the call. No attempt happened, so none is recorded or counted:
+            // the same attempt is parked on a retry topic until the endpoint may be tried again.
+            RetryDecision parked = retryPolicy.defer();
+            retryPublisher.publishTo(parked.topic(), message.deferred(parked.notBefore())).join();
+            return;
+        }
+        DeliveryOutcome outcome = result.get();
 
         if (outcome instanceof DeliveryOutcome.Retryable retryable) {
             Optional<RetryDecision> decision = retryPolicy.next(message.attempt(), retryable);
@@ -92,13 +104,18 @@ public class DeliveryDispatcher {
         }
     }
 
-    private DeliveryOutcome deliver(DeliveryMessage message) {
+    /** Returns the result of the attempt, or empty when the circuit breaker did not allow the call. */
+    private Optional<DeliveryOutcome> deliver(DeliveryMessage message) {
         Endpoint endpoint = endpoints.findById(message.endpointId()).orElse(null);
         if (endpoint == null) {
-            return new DeliveryOutcome.Permanent(0, "endpoint not found");
+            return Optional.of(new DeliveryOutcome.Permanent(0, "endpoint not found"));
         }
         if (endpoint.getState() == EndpointState.DISABLED) {
-            return new DeliveryOutcome.Permanent(0, "endpoint disabled");
+            return Optional.of(new DeliveryOutcome.Permanent(0, "endpoint disabled"));
+        }
+        // Asked before waiting for permits: a message for a failing endpoint should not queue behind others to be refused.
+        if (breaker.tryAcquire(endpoint.getId()) == BreakerPermit.REJECT) {
+            return Optional.empty();
         }
 
         Semaphore endpointPermits = gateFor(endpoint);
@@ -108,12 +125,36 @@ public class DeliveryDispatcher {
         try {
             global.acquireUninterruptibly();
             try {
-                return sender.send(message, endpoint);
+                DeliveryOutcome outcome = send(message, endpoint);
+                reportToBreaker(endpoint, outcome);
+                return Optional.of(outcome);
             } finally {
                 global.release();
             }
         } finally {
             endpointPermits.release();
+        }
+    }
+
+    /** An exception from the sender counts as a failure too; otherwise a probe that crashed would never report back. */
+    private DeliveryOutcome send(DeliveryMessage message, Endpoint endpoint) {
+        try {
+            return sender.send(message, endpoint);
+        } catch (RuntimeException e) {
+            breaker.recordFailure(endpoint.getId());
+            throw e;
+        }
+    }
+
+    /**
+     * The breaker measures whether the endpoint is reachable and healthy. A permanent failure (for example 404 or 400)
+     * means the receiver answered, so it is not a sign of an unhealthy endpoint.
+     */
+    private void reportToBreaker(Endpoint endpoint, DeliveryOutcome outcome) {
+        if (outcome instanceof DeliveryOutcome.Retryable) {
+            breaker.recordFailure(endpoint.getId());
+        } else {
+            breaker.recordSuccess(endpoint.getId());
         }
     }
 

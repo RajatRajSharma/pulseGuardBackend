@@ -15,6 +15,7 @@ time, and one bad endpoint never hurts the others.*
 | **Jitter** | Add randomness so retries do not arrive all at once. | ±20% on every retry delay. |
 | **Bulkhead** | Separate resource pools, so one failure cannot use up everything. | Per-endpoint semaphore + global semaphore in `DeliveryDispatcher`. |
 | **Backpressure** | When we are overloaded, slow the input instead of dying. | `DeliveryPollLoop` pauses reading at 1000 unfinished, resumes at 500. |
+| **Circuit breaker** | Stop calling a receiver that keeps failing; test it with one call after a cooldown. | `RedisBreakerStore` + three Lua scripts, state shared by all workers (section 10). |
 | **Graceful degradation** | If a helper is down, keep the core working. | Rate limiter falls back to in-memory when Redis is down. |
 | **Dead-letter queue (DLQ)** | A place for messages that cannot succeed, so they do not block others. | `webhook-dlq` gets deliveries that failed for good and unreadable messages (section 9). |
 | **Poison message** | A message that always fails to process. | Unreadable JSON is logged and skipped, so it cannot block its partition. |
@@ -45,6 +46,8 @@ POST /events -> Kafka webhook-events -> poll thread -> virtual thread -> HTTP to
 | App crashes | After restart, Kafka gives us messages from the last committed offset | We commit only below the first unfinished message. |
 | Rebalance (another worker joins) | Revoked partitions are drained and committed before they move | The new owner does not repeat finished work. |
 | Too many deliveries at once | Reading from Kafka pauses; polling goes on so the group still sees us | Kafka keeps the messages; we just read them later. |
+| An endpoint fails 10 times in a row | The breaker opens: calls are skipped, messages are parked on `webhook-retry-1m` with the same attempt number | No attempt is used up, so the messages are not pushed to the dead-letter topic by an outage. |
+| Redis (breaker) is down | Every call is allowed | Deliveries go on; timeouts and retries still limit the damage. |
 | One endpoint is very slow | Its own semaphore fills up; other endpoints still have permits | Bulkhead. Per-endpoint permit is taken **before** the global one. |
 | Unreadable message | Copied untouched to `webhook-dlq`, then skipped | It would block its partition forever otherwise; the copy keeps it for a person to look at. |
 
@@ -124,13 +127,53 @@ Order of steps: save the result in the database, then publish to the dead-letter
 committed. If publishing fails, the whole message is tried again, so a failed delivery is never silently dropped.
 Messages in Kafka are kept for the topic's retention (7 days by default), so replay has to happen in that time.
 
-## 10. Not built yet (so you do not assume it exists)
+## 10. The circuit breaker (Day 18)
 
-- The circuit breaker per endpoint (stop calling a dead receiver) and the SSRF guard.
+Retries protect one message. The breaker protects the **endpoint and us**: when a receiver is clearly down, we stop
+calling it, so we do not fill our threads and sockets with calls that will time out, and we do not hammer a
+receiver that is trying to recover.
+
+```
+            10 failures in a row
+   CLOSED ------------------------> OPEN
+     ^                                |  cooldown over (60 s, doubles, max 30 min)
+     |  probe works                   v
+     +-------------------------- HALF_OPEN --- probe fails ---> OPEN (cooldown x 2)
+```
+
+- **State lives in Redis** (hash `cb:{endpointId}`: `state`, `failures`, `openedAt`, `cooldownMs`, `probeAt`), so all
+  workers share one view of the endpoint. A breaker kept in each worker's memory would need 10 failures per worker.
+- **Three Lua scripts** (`breaker_acquire`, `breaker_failure`, `breaker_success`). Redis runs a script as one
+  step, so check-and-change cannot be split.
+- **Single probe:** when the cooldown ends, 50 workers may ask at the same moment. The acquire script changes
+  `OPEN` to `HALF_OPEN` in the same step that decides, so exactly one gets `PROBE` and the rest get `REJECT`.
+- **Probe that never reports back** (the worker crashed): after `probe-timeout` another worker may probe, so the
+  breaker cannot stay half open forever.
+- **Late results while OPEN** (calls that started before it opened) are ignored. Otherwise one late success would
+  close a breaker that has not proved anything.
+- **What counts as a failure:** timeout, connection error, 5xx, 429 (`Retryable`). A 4xx such as 404 is an answer:
+  the receiver is alive, so it counts as reachable. An exception from the sender counts as a failure.
+- **A refused call is not an attempt.** The dispatcher saves nothing and parks the same message, with the same attempt
+  number, on `webhook-retry-1m`. If the breaker is still open when it comes back, it is parked again. So a down
+  endpoint cannot use up the retry budget of its messages and push them to the dead-letter topic.
+- **Redis down:** the store "fails open": every call is allowed. A breaker is an optimisation; losing it for a
+  while must not stop deliveries. (Same choice as the rate limiter.)
+- A successful probe deletes the key: nothing is left behind for a healthy endpoint, and the next trip starts at the
+  base cooldown again. The key expires after twice the maximum cooldown, so removed endpoints clean themselves up.
+- Settings: `pulseguard.breaker.failure-threshold`, `base-cooldown`, `max-cooldown`, `probe-timeout`.
+
+## 11. Not built yet (so you do not assume it exists)
+
+- The SSRF guard (blocking private and loopback addresses) and endpoint states driven by the breaker.
 - Replay of failed deliveries.
 
-## 11. Questions to practise
+## 12. Questions to practise
 
+- Why must "check the state" and "become the probe" be one Lua script and not two Redis calls?
+- Why is a refused call not counted as an attempt, and what would happen to a down endpoint's messages if it were?
+- Why does a 404 not count as a failure for the breaker, and a 503 does?
+- What happens if the probe's worker crashes in the middle of the call?
+- Why is it right to let every call through when Redis is down?
 - Why is a partition `seek`ed back when its message is early, instead of just skipping the message?
 - Why does the retry loop need its own consumer group?
 - What would happen to the group if the retry loop called `Thread.sleep(60_000)` on the poll thread?

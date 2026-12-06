@@ -11,4 +11,7 @@ public interface RetryPolicy {
      * @return where and when to try again, or empty when the attempts are used up
      */
     Optional<RetryDecision> next(int attemptJustFailed, DeliveryOutcome.Retryable cause);
+
+    /** Where to park a message that was not tried at all (the circuit breaker refused), without using up an attempt. */
+    RetryDecision defer();
 }

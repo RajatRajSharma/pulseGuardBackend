@@ -43,7 +43,7 @@ flowchart LR
 - `enable.auto.commit=false` and `ack-mode=manual`: `DeliveryConsumer` commits (`ack.acknowledge()`) only after the result is saved in Postgres.
 - If the worker dies between sending and committing, the next worker starts from the old offset. The endpoint may get the same webhook twice, but a delivery is never lost. This is **at-least-once**.
 - `delivery_attempt` has a unique key `(delivery_id, attempt_no, delivery_created_at)` and the insert uses `ON CONFLICT DO NOTHING`, so the second save of the same attempt changes nothing. Receivers can use `X-PulseGuard-Delivery-Id` to ignore a repeated call.
-- `max.poll.records=1` means one message is taken per poll, so a rebalance never has more than one unfinished message.
+- `max.poll.records=50` and a batch listener: one poll returns up to 50 messages. They are delivered in parallel on virtual threads (see `virtual_threads.md`) and the offset is committed once, after all of them are saved.
 
 ## Rebalancing
 
@@ -72,8 +72,8 @@ sequenceDiagram
 
 What this means for our code:
 - During a rebalance the consumers stop reading for a moment, then continue. Nothing is lost.
-- Because the offset is committed only after the save, the partition that moves to B restarts at the last committed offset. The one message A was working on, if it was not committed, is handled again by B. This is the duplicate the unique attempt key absorbs.
-- Not built yet: with one message at a time there is nothing in flight to wait for. When virtual threads send many messages at once (Day 14+), a rebalance listener must wait for them and commit only the contiguous finished offsets (LLD §7.3).
+- Because the offset is committed only after the save, the partition that moves to B restarts at the last committed offset. The batch A was working on, if it was not committed, is handled again by B. These are the duplicates the unique attempt key absorbs.
+- Not built yet: the commit waits for the whole batch, so one slow endpoint delays the commit of its batch. A rebalance listener that waits for in-flight deliveries, plus an offset tracker that commits only the contiguous finished offsets, comes next (LLD §7.3).
 
 ## When the database is down
 

@@ -11,9 +11,9 @@ public class KafkaConsumerConfig {
 
     /**
      * What happens when the listener throws (for example the database is down).
-     * The same message is read again after 1 second, with no limit on the number of tries, so the offset
-     * is never committed for a message that was not saved. The partition waits until the problem is fixed.
-     * The default handler would give up after 10 tries and skip the message, which would lose the delivery.
+     * The same records are read again after 1 second, with no limit on the number of tries, so the offset
+     * is never committed for records that were not saved. The partition waits until the problem is fixed.
+     * The default handler would give up after 10 tries and skip the records, which would lose deliveries.
      */
     @Bean
     CommonErrorHandler kafkaErrorHandler() {

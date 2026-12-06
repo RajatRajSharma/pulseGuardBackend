@@ -163,10 +163,10 @@ Goal: messages are consumed, signed, POSTed to receivers on Virtual Threads, att
 
 ### Day 14 — Virtual Threads + bulkheads
 - [ ] Learn: platform vs virtual threads, why blocking I/O is cheap on VT (read JEP 444 summary)
-- [ ] Switch delivery to `newVirtualThreadPerTaskExecutor()`
-- [ ] Add global + per-endpoint `Semaphore` (acquire per-endpoint **first**, release in `finally`)
-- [ ] Test with `slow` mock: one slow endpoint must not block healthy ones
-- [ ] **(AI)** Review for thread-safety and VT pinning (`synchronized` around I/O)
+- ✅ Switch delivery to `newVirtualThreadPerTaskExecutor()`
+- ✅ Add global + per-endpoint `Semaphore` (acquire per-endpoint **first**, release in `finally`)
+- ✅ Test with `slow` mock: one slow endpoint must not block healthy ones
+- ✅ **(AI)** Review for thread-safety and VT pinning (`synchronized` around I/O)
 - Learned / Stuck: 
 
 ### Day 15 — OffsetTracker + week review

@@ -1,0 +1,229 @@
+package com.pulseguard.backend.delivery;
+
+import com.pulseguard.backend.entity.Endpoint;
+import com.pulseguard.backend.entity.EndpointState;
+import com.pulseguard.backend.port.WebhookSender;
+import com.pulseguard.backend.repository.DeliveryRepository;
+import com.pulseguard.backend.repository.EndpointRepository;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+class DeliveryDispatcherTest {
+
+    private final Map<UUID, Endpoint> endpointsById = new ConcurrentHashMap<>();
+    private final EndpointRepository endpoints = mock(EndpointRepository.class);
+    private final DeliveryRepository deliveries = mock(DeliveryRepository.class);
+    private final List<DeliveryDispatcher> created = new ArrayList<>();
+
+    @BeforeEach
+    void setUp() {
+        when(endpoints.findById(any())).thenAnswer(call -> Optional.ofNullable(endpointsById.get(call.<UUID>getArgument(0))));
+    }
+
+    @AfterEach
+    void tearDown() {
+        created.forEach(DeliveryDispatcher::shutdown);
+    }
+
+    private DeliveryDispatcher dispatcher(WebhookSender sender, int maxInFlight) {
+        DeliveryDispatcher dispatcher = new DeliveryDispatcher(endpoints, sender, deliveries, maxInFlight);
+        created.add(dispatcher);
+        return dispatcher;
+    }
+
+    private Endpoint endpoint(int maxConcurrency, EndpointState state) {
+        Endpoint endpoint = new Endpoint();
+        endpoint.setId(UUID.randomUUID());
+        endpoint.setMaxConcurrency(maxConcurrency);
+        endpoint.setState(state);
+        endpointsById.put(endpoint.getId(), endpoint);
+        return endpoint;
+    }
+
+    private DeliveryMessage messageFor(Endpoint endpoint) {
+        return DeliveryMessage.firstAttempt(UUID.randomUUID(), endpoint.getId(), UUID.randomUUID(),
+                "payment.succeeded", "{}", Instant.now());
+    }
+
+    /** Counts how many sends run at the same time, and can hold sends until released. */
+    private static class BlockingSender implements WebhookSender {
+        final CountDownLatch release = new CountDownLatch(1);
+        final AtomicInteger running = new AtomicInteger();
+        final AtomicInteger maxRunning = new AtomicInteger();
+        final UUID blockedEndpoint;   // null = block every endpoint
+
+        BlockingSender(UUID blockedEndpoint) {
+            this.blockedEndpoint = blockedEndpoint;
+        }
+
+        @Override
+        public DeliveryOutcome send(DeliveryMessage message, com.pulseguard.backend.entity.Endpoint endpoint,
+                                    Map<String, String> extraHeaders) {
+            int now = running.incrementAndGet();
+            maxRunning.accumulateAndGet(now, Math::max);
+            try {
+                if (blockedEndpoint == null || blockedEndpoint.equals(message.endpointId())) {
+                    release.await(10, TimeUnit.SECONDS);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                running.decrementAndGet();
+            }
+            return new DeliveryOutcome.Success(200, 1);
+        }
+    }
+
+    @Test
+    void successfulSendIsRecorded() {
+        Endpoint endpoint = endpoint(5, EndpointState.ACTIVE);
+        DeliveryMessage message = messageFor(endpoint);
+        DeliveryOutcome outcome = new DeliveryOutcome.Success(200, 3);
+        DeliveryDispatcher dispatcher = dispatcher((m, e, h) -> outcome, 100);
+
+        dispatcher.dispatch(message).join();
+
+        verify(deliveries).record(message, outcome);
+    }
+
+    @Test
+    void unknownEndpointIsRecordedAsPermanentWithoutSending() {
+        DeliveryMessage message = DeliveryMessage.firstAttempt(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
+                "payment.succeeded", "{}", Instant.now());
+        WebhookSender sender = mock(WebhookSender.class);
+
+        dispatcher(sender, 100).dispatch(message).join();
+
+        verifyNoInteractions(sender);
+        verify(deliveries).record(message, new DeliveryOutcome.Permanent(0, "endpoint not found"));
+    }
+
+    @Test
+    void disabledEndpointIsNotCalled() {
+        Endpoint endpoint = endpoint(5, EndpointState.DISABLED);
+        DeliveryMessage message = messageFor(endpoint);
+        WebhookSender sender = mock(WebhookSender.class);
+
+        dispatcher(sender, 100).dispatch(message).join();
+
+        verifyNoInteractions(sender);
+        verify(deliveries).record(message, new DeliveryOutcome.Permanent(0, "endpoint disabled"));
+    }
+
+    @Test
+    void oneSlowEndpointDoesNotBlockHealthyOnes() throws Exception {
+        Endpoint slow = endpoint(2, EndpointState.ACTIVE);
+        Endpoint healthy = endpoint(20, EndpointState.ACTIVE);
+        BlockingSender sender = new BlockingSender(slow.getId());
+        DeliveryDispatcher dispatcher = dispatcher(sender, 100);
+
+        List<CompletableFuture<Void>> slowOnes = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            slowOnes.add(dispatcher.dispatch(messageFor(slow)));    // 6 messages, but only 2 may run at once
+        }
+        List<CompletableFuture<Void>> healthyOnes = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            healthyOnes.add(dispatcher.dispatch(messageFor(healthy)));
+        }
+
+        // The healthy endpoint finishes while the slow one is still stuck.
+        CompletableFuture.allOf(healthyOnes.toArray(CompletableFuture[]::new)).get(3, TimeUnit.SECONDS);
+        assertThat(slowOnes).noneMatch(CompletableFuture::isDone);
+
+        sender.release.countDown();
+        CompletableFuture.allOf(slowOnes.toArray(CompletableFuture[]::new)).get(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void perEndpointLimitIsRespected() throws Exception {
+        Endpoint endpoint = endpoint(3, EndpointState.ACTIVE);
+        BlockingSender sender = new BlockingSender(null);
+        DeliveryDispatcher dispatcher = dispatcher(sender, 100);
+
+        List<CompletableFuture<Void>> all = new ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+            all.add(dispatcher.dispatch(messageFor(endpoint)));
+        }
+        Thread.sleep(300);   // let every virtual thread that can start, start
+        sender.release.countDown();
+        CompletableFuture.allOf(all.toArray(CompletableFuture[]::new)).get(5, TimeUnit.SECONDS);
+
+        assertThat(sender.maxRunning.get()).isEqualTo(3);
+    }
+
+    @Test
+    void globalLimitIsRespectedAcrossEndpoints() throws Exception {
+        BlockingSender sender = new BlockingSender(null);
+        DeliveryDispatcher dispatcher = dispatcher(sender, 4);
+
+        List<CompletableFuture<Void>> all = new ArrayList<>();
+        for (int i = 0; i < 15; i++) {
+            all.add(dispatcher.dispatch(messageFor(endpoint(20, EndpointState.ACTIVE))));   // 15 different endpoints
+        }
+        Thread.sleep(300);
+        sender.release.countDown();
+        CompletableFuture.allOf(all.toArray(CompletableFuture[]::new)).get(5, TimeUnit.SECONDS);
+
+        assertThat(sender.maxRunning.get()).isEqualTo(4);
+    }
+
+    @Test
+    void permitsAreReleasedWhenTheSenderThrows() {
+        Endpoint endpoint = endpoint(1, EndpointState.ACTIVE);
+        AtomicInteger calls = new AtomicInteger();
+        // Global and per-endpoint limit are both 1: if a permit leaked, the second call would wait forever.
+        DeliveryDispatcher dispatcher = dispatcher((m, e, h) -> {
+            if (calls.getAndIncrement() == 0) {
+                throw new IllegalStateException("boom");
+            }
+            return new DeliveryOutcome.Success(200, 1);
+        }, 1);
+
+        CompletableFuture<Void> first = dispatcher.dispatch(messageFor(endpoint));
+        assertThatThrownBy(() -> first.get(3, TimeUnit.SECONDS)).hasRootCauseInstanceOf(IllegalStateException.class);
+
+        CompletableFuture<Void> second = dispatcher.dispatch(messageFor(endpoint));
+        assertThat(second).succeedsWithin(3, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void changedMaxConcurrencyTakesEffectForNewMessages() throws Exception {
+        Endpoint endpoint = endpoint(1, EndpointState.ACTIVE);
+        BlockingSender sender = new BlockingSender(null);
+        DeliveryDispatcher dispatcher = dispatcher(sender, 100);
+
+        dispatcher.dispatch(messageFor(endpoint));          // takes the only permit of the old limit and waits
+        Thread.sleep(200);
+        endpoint.setMaxConcurrency(3);                      // the owner raised the limit
+        List<CompletableFuture<Void>> more = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            more.add(dispatcher.dispatch(messageFor(endpoint)));
+        }
+        Thread.sleep(300);
+
+        assertThat(sender.running.get()).isEqualTo(3);      // the 2 new ones did not wait behind the old permit
+        sender.release.countDown();
+        CompletableFuture.allOf(more.toArray(CompletableFuture[]::new)).get(5, TimeUnit.SECONDS);
+    }
+}

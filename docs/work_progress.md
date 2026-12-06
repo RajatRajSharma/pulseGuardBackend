@@ -232,12 +232,20 @@ Goal: failures retry with backoff, poison messages land in DLQ, bad endpoints ge
 - Learned / Stuck: 
 
 ### Day 20 — Replay + week review
-- [ ] `ReplayService.replay` (tenant-scoped!) + `POST /deliveries/{id}/replay`
-- [ ] **(AI)** Bulk replay endpoint + audit row
-- [ ] **(AI)** `AlertSettingsController` + alert trigger (draft; I review)
-- [ ] Manual chaos: kill receiver mid-run → retries → DLQ → replay works
-- [ ] **(AI)** Week 4 review
-- Learned / Stuck: 
+- [x] `ReplayService.replay` (tenant-scoped!) + `POST /deliveries/{id}/replay`
+- [x] **(AI)** Bulk replay endpoint + audit row
+- [x] **(AI)** `AlertSettingsController` + alert trigger (draft; I review)
+- [x] Manual chaos: kill receiver mid-run → retries → DLQ → replay works  *(not run by hand: Docker is off. `ReplayFlowTest` runs the same story in memory, and the manual steps are in `docs/resilience.md` section 13)*
+- [x] **(AI)** Week 4 review
+- Learned / Stuck: replay creates a new delivery so history is never rewritten; `replayed_at` + `Idempotency-Key` make repeats safe; save-then-publish needs an undo.
+- Not verified: `V4__replay_and_alerts.sql`, the SQL in `ReplayRepository` and the HTTP routes need Docker (Postgres/Kafka) and have not run. All 64 unit tests of this area pass.
+- Not enforced: "admin only" for bulk replay and `PUT /alert-settings`. Roles arrive with JWT on Day 21. Alerts only log; no email yet.
+
+**Week 4 review**
+- Built: retry tiers, DLQ, offset watermark, circuit breaker, SSRF guard, endpoint states, replay, alerts.
+- Strongest: every failure path ends somewhere visible (retry, park, DLQ, or alert), and each has a test.
+- Risks to fix next: (1) no role checks yet; (2) DNS rebinding only partly closed; (3) `/test` has no rate limit; (4) alert cooldown is per instance; (5) the Docker-only tests (repositories, Redis breaker, API, V4 migration) have never run on this machine, so run them as soon as Docker is on, before Week 5.
+- Replay of a very old delivery needs its partition to still exist (`created_at` is in the key); retention must not drop DLQ rows that are still replayable.
 
 ---
 

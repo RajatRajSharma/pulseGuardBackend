@@ -223,13 +223,58 @@ metadata address stay blocked in both modes. Production must set it to `false` (
   so no database connection is held while a slow receiver answers.
 - Not done: a rate limit on `/test`. It makes an outbound request per call, so it should get one.
 
-## 13. Not built yet (so you do not assume it exists)
+## 13. Replay, audit and alerts (Day 20)
 
-- Replay of failed deliveries.
+**Replay makes a new delivery; it never edits the old one.** The failed delivery keeps its history. A replay inserts a
+new `PENDING` delivery (`replay_of` points at the original), then publishes it to the main topic from attempt 1, so
+it gets the full retry ladder again. The payload is copied byte for byte, so the signature is over the same text.
+
+- `POST /api/v1/deliveries/{id}/replay` (header `Idempotency-Key` optional, 1-128 chars) and
+  `POST /api/v1/deliveries/replay` (`{endpointId, limit}`, default 500, max 1000). Both answer `202`.
+- Only `DLQ` deliveries can be replayed. A missing or disabled endpoint gives `409`. A paused endpoint is allowed:
+  the breaker will park the message until a probe works.
+- Tenant-scoped: another tenant's delivery id gives `404`, the same as a missing one (no IDOR, no hint it exists).
+- `replayed_at` on the original stops a bulk replay from sending the same delivery twice. `replay_audit` records who
+  (API key id), what (original and new id), when, the idempotency key and the `bulk_id` that groups a bulk run.
+- Same `Idempotency-Key` again returns the first result and sends nothing. The key is unique per tenant (partial
+  unique index), so two requests at the same moment cannot both win. A key reused for another delivery gives `409`.
+- **Save first, then publish.** If publishing fails, the new delivery and audit row are removed and the original is
+  marked replayable again (`undoReplay`), then the client gets `503` and can retry. A PENDING row with no message
+  behind it would be a delivery nobody ever sends.
+- Bulk stops at the first publish failure and reports `{replayed, failed, more}`. `more = true` means the limit was
+  reached and calling again will continue.
+
+**Alerts (draft).** `GET/PUT /api/v1/alert-settings` stores `{enabled, email, onDeadLetter, onEndpointPaused}` per
+tenant. The dispatcher calls `AlertService` when a delivery is dead-lettered and when it is the call that really
+paused an endpoint (the conditional update changed a row). An alert that fails is logged and ignored: it must never
+fail or repeat a delivery that is already done.
+
+- A cooldown (`pulseguard.alerts.cooldown`, default 5 minutes) per tenant, endpoint and kind keeps 1000 failures
+  from sending 1000 emails. It is in memory, so with several instances each one alerts once per cooldown.
+- The notifier is `LoggingAlertNotifier`: it writes a WARN line. No email is sent yet. A real channel needs its own
+  SSRF guard if it posts to a customer-given URL.
+
+**Chaos run (manual).** 1) start the stack, create an endpoint pointing at a receiver you control; 2) send events,
+then stop the receiver; 3) watch attempts go 5s, 1m, 10m, 1h and the delivery reach `DLQ` (topic `webhook-dlq`),
+and the breaker open (endpoint `PAUSED_BY_BREAKER`); 4) start the receiver and `POST /endpoints/{id}/enable`;
+5) `POST /deliveries/{id}/replay` and see it arrive. `ReplayFlowTest` runs the same story in memory.
+
+## 14. Not built yet (so you do not assume it exists)
+
+- Roles. Replay, bulk replay and `PUT /alert-settings` are open to any valid API key of the tenant. "Admin only"
+  needs the JWT roles of Day 21.
+- A real alert channel (email) and a shared cooldown across instances.
 - Closing the DNS rebinding gap completely (see section 11).
 - A rate limit on `POST /endpoints/{id}/test`.
 
-## 14. Questions to practise
+## 15. Questions to practise
+
+- Why does a replay create a new delivery instead of resetting the old one?
+- What stops a bulk replay, run twice, from sending every delivery twice?
+- Why is the new row saved before the message is published, and what undoes it if publishing fails?
+- Why does a delivery of another tenant give `404` and not `403`?
+ the DNS rebinding gap completely (see section 11).
+- A rate limit on `POST /endpoints/{id}/test`.
 
 - Why must "check the state" and "become the probe" be one Lua script and not two Redis calls?
 - Why is a refused call not counted as an attempt, and what would happen to a down endpoint's messages if it were?

@@ -7,6 +7,7 @@ import com.pulseguard.backend.port.BreakerPermit;
 import com.pulseguard.backend.port.BreakerState;
 import com.pulseguard.backend.port.BreakerStore;
 import com.pulseguard.backend.port.RetryPublisher;
+import com.pulseguard.backend.service.AlertService;
 import com.pulseguard.backend.port.WebhookSender;
 import com.pulseguard.backend.repository.DeliveryRepository;
 import com.pulseguard.backend.repository.EndpointRepository;
@@ -60,9 +61,10 @@ class DeliveryDispatcherTest {
     private final RetryPolicy retryPolicy = mock(RetryPolicy.class);
     private final RetryPublisher retryPublisher = mock(RetryPublisher.class);
     private final BreakerStore breaker = mock(BreakerStore.class);
+    private final AlertService alerts = mock(AlertService.class);
 
     private DeliveryDispatcher dispatcher(WebhookSender sender, int maxInFlight) {
-        DeliveryDispatcher dispatcher = new DeliveryDispatcher(endpoints, sender, deliveries, retryPolicy, retryPublisher, breaker, maxInFlight);
+        DeliveryDispatcher dispatcher = new DeliveryDispatcher(endpoints, sender, deliveries, retryPolicy, retryPublisher, breaker, alerts, maxInFlight);
         created.add(dispatcher);
         return dispatcher;
     }
@@ -218,6 +220,64 @@ class DeliveryDispatcherTest {
         dispatcher((m, e, h) -> failure, 100).dispatch(messageFor(endpoint)).join();
 
         verify(endpoints, never()).transition(any(), any(), any());
+    }
+
+    @Test
+    void pausingAnEndpointRaisesOneAlertForTheTenant() {
+        Endpoint endpoint = endpoint(5, EndpointState.ACTIVE);
+        endpoint.setTenantId(UUID.randomUUID());
+        DeliveryOutcome.Retryable failure = new DeliveryOutcome.Retryable(503, "http 503", null);
+        when(retryPolicy.next(1, failure)).thenReturn(Optional.empty());
+        when(breaker.recordFailure(endpoint.getId())).thenReturn(BreakerState.OPEN);
+        when(endpoints.transition(endpoint.getId(), EndpointState.ACTIVE, EndpointState.PAUSED_BY_BREAKER)).thenReturn(1);
+
+        dispatcher((m, e, h) -> failure, 100).dispatch(messageFor(endpoint)).join();
+
+        verify(alerts).endpointPaused(endpoint.getTenantId(), endpoint.getId());
+    }
+
+    @Test
+    void noAlertWhenAnotherWorkerAlreadyPausedTheEndpoint() {
+        Endpoint endpoint = endpoint(5, EndpointState.ACTIVE);
+        DeliveryOutcome.Retryable failure = new DeliveryOutcome.Retryable(503, "http 503", null);
+        when(retryPolicy.next(1, failure)).thenReturn(Optional.empty());
+        when(breaker.recordFailure(endpoint.getId())).thenReturn(BreakerState.OPEN);
+        when(endpoints.transition(any(), any(), any())).thenReturn(0);      // the conditional update changed no row
+
+        dispatcher((m, e, h) -> failure, 100).dispatch(messageFor(endpoint)).join();
+
+        verify(alerts, never()).endpointPaused(any(), any());
+    }
+
+    @Test
+    void aDeadLetteredDeliveryRaisesAnAlertWithTheReason() {
+        Endpoint endpoint = endpoint(5, EndpointState.ACTIVE);
+        DeliveryMessage message = messageFor(endpoint);
+
+        dispatcher((m, e, h) -> new DeliveryOutcome.Permanent(404, "HTTP 404"), 100).dispatch(message).join();
+
+        verify(alerts).deliveryDeadLettered(message.tenantId(), endpoint.getId(), message.deliveryId(), "HTTP 404");
+    }
+
+    @Test
+    void aFailingAlertNeverFailsTheDelivery() {
+        Endpoint endpoint = endpoint(5, EndpointState.ACTIVE);
+        org.mockito.Mockito.doThrow(new IllegalStateException("settings table missing"))
+                .when(alerts).deliveryDeadLettered(any(), any(), any(), any());
+
+        dispatcher((m, e, h) -> new DeliveryOutcome.Permanent(404, "HTTP 404"), 100)
+                .dispatch(messageFor(endpoint)).join();          // does not throw
+
+        verify(retryPublisher).publishTo(eq(KafkaTopicConfig.DLQ), any());
+    }
+
+    @Test
+    void successRaisesNoAlert() {
+        Endpoint endpoint = endpoint(5, EndpointState.ACTIVE);
+
+        dispatcher((m, e, h) -> new DeliveryOutcome.Success(200, 1), 100).dispatch(messageFor(endpoint)).join();
+
+        verifyNoInteractions(alerts);
     }
 
     @Test

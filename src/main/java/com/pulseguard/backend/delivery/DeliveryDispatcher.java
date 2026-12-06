@@ -7,6 +7,7 @@ import com.pulseguard.backend.port.BreakerPermit;
 import com.pulseguard.backend.port.BreakerState;
 import com.pulseguard.backend.port.BreakerStore;
 import com.pulseguard.backend.port.RetryPublisher;
+import com.pulseguard.backend.service.AlertService;
 import com.pulseguard.backend.port.WebhookSender;
 import com.pulseguard.backend.repository.DeliveryRepository;
 import com.pulseguard.backend.repository.EndpointRepository;
@@ -50,13 +51,14 @@ public class DeliveryDispatcher {
     private final RetryPolicy retryPolicy;
     private final RetryPublisher retryPublisher;
     private final BreakerStore breaker;
+    private final AlertService alerts;
     private final Semaphore global;
     // One virtual thread per task. Virtual threads are not pooled: creating one costs about as much as creating an object.
     private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
     private final Map<UUID, Gate> gates = new ConcurrentHashMap<>();
 
     public DeliveryDispatcher(EndpointRepository endpoints, WebhookSender sender, DeliveryRepository deliveries,
-                              RetryPolicy retryPolicy, RetryPublisher retryPublisher, BreakerStore breaker,
+                              RetryPolicy retryPolicy, RetryPublisher retryPublisher, BreakerStore breaker, AlertService alerts,
                               @Value("${pulseguard.delivery.max-in-flight:5000}") int maxInFlight) {
         this.endpoints = endpoints;
         this.sender = sender;
@@ -64,6 +66,7 @@ public class DeliveryDispatcher {
         this.retryPolicy = retryPolicy;
         this.retryPublisher = retryPublisher;
         this.breaker = breaker;
+        this.alerts = alerts;
         this.global = new Semaphore(maxInFlight, true);
     }
 
@@ -106,6 +109,8 @@ public class DeliveryDispatcher {
         if (outcome instanceof DeliveryOutcome.Permanent) {
             // Same order as for a retry: saved first, then queued. The dead-letter topic is where a replay starts from.
             retryPublisher.publishTo(KafkaTopicConfig.DLQ, message).join();
+            String reason = ((DeliveryOutcome.Permanent) outcome).reason();
+            tryToAlert(() -> alerts.deliveryDeadLettered(message.tenantId(), message.endpointId(), message.deliveryId(), reason));
         }
     }
 
@@ -157,8 +162,9 @@ public class DeliveryDispatcher {
      */
     private void reportToBreaker(Endpoint endpoint, DeliveryOutcome outcome) {
         if (outcome instanceof DeliveryOutcome.Retryable) {
-            if (breaker.recordFailure(endpoint.getId()) == BreakerState.OPEN) {
-                changeState(endpoint, EndpointState.ACTIVE, EndpointState.PAUSED_BY_BREAKER);
+            if (breaker.recordFailure(endpoint.getId()) == BreakerState.OPEN
+                    && changeState(endpoint, EndpointState.ACTIVE, EndpointState.PAUSED_BY_BREAKER)) {
+                tryToAlert(() -> alerts.endpointPaused(endpoint.getTenantId(), endpoint.getId()));   // only the call that really paused it
             }
         } else if (breaker.recordSuccess(endpoint.getId()) == BreakerState.CLOSED) {
             changeState(endpoint, EndpointState.PAUSED_BY_BREAKER, EndpointState.ACTIVE);
@@ -170,14 +176,24 @@ public class DeliveryDispatcher {
      * update is conditional, so an endpoint that a person disabled is never switched back on by a probe.
      * Failing to save it must not fail the delivery: the call is already made, and the breaker itself still works.
      */
-    private void changeState(Endpoint endpoint, EndpointState from, EndpointState to) {
+    private boolean changeState(Endpoint endpoint, EndpointState from, EndpointState to) {
         if (endpoint.getState() != from) {
-            return;
+            return false;
         }
         try {
-            endpoints.transition(endpoint.getId(), from, to);
+            return endpoints.transition(endpoint.getId(), from, to) > 0;
         } catch (RuntimeException e) {
             log.warn("Could not change endpoint {} from {} to {}: {}", endpoint.getId(), from, to, e.toString());
+            return false;
+        }
+    }
+
+    /** An alert that cannot be raised must never fail or repeat a delivery that is already done. */
+    private void tryToAlert(Runnable alert) {
+        try {
+            alert.run();
+        } catch (RuntimeException e) {
+            log.warn("Could not raise an alert: {}", e.toString());
         }
     }
 

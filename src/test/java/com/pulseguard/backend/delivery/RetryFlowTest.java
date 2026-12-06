@@ -6,6 +6,7 @@ import com.pulseguard.backend.entity.EndpointState;
 import com.pulseguard.backend.port.BreakerPermit;
 import com.pulseguard.backend.port.BreakerStore;
 import com.pulseguard.backend.port.RetryPublisher;
+import com.pulseguard.backend.service.AlertService;
 import com.pulseguard.backend.port.WebhookSender;
 import com.pulseguard.backend.repository.DeliveryRepository;
 import com.pulseguard.backend.repository.EndpointRepository;
@@ -74,7 +75,7 @@ class RetryFlowTest {
         RetryPolicy policy = new ExponentialTierPolicy(clock, maxAttempts, () -> 0.5);
         BreakerStore breaker = mock(BreakerStore.class);
         when(breaker.tryAcquire(any())).thenReturn(BreakerPermit.ALLOW);
-        dispatcher = new DeliveryDispatcher(endpoints, sender, deliveries, policy, publisher, breaker, 100);
+        dispatcher = new DeliveryDispatcher(endpoints, sender, deliveries, policy, publisher, breaker, mock(AlertService.class), 100);
     }
 
     private DeliveryMessage first() {

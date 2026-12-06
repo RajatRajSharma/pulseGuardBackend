@@ -22,6 +22,7 @@ public class SecurityConfig {
             .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))   // no sessions, every request carries its key
             .authorizeHttpRequests(auth -> auth
                 .requestMatchers("/actuator/health", "/error").permitAll()
+                .requestMatchers("/mock/**").permitAll()   // the mock receiver (dev profile only) is called without a key; with no dev profile the path is a 404
                 .requestMatchers("/api/v1/api-keys/**").hasRole("ADMIN")   // TEMP: admin login until JWT dashboard login (Week 5)
                 .requestMatchers("/api/v1/**").hasRole("API_CLIENT")        // everything else needs a valid API key
                 .anyRequest().denyAll())

@@ -142,9 +142,9 @@ Goal: `POST /api/v1/events` authenticates, rate-limits, dedupes, publishes to Ka
 Goal: messages are consumed, signed, POSTed to receivers on Virtual Threads, attempts saved, offsets committed correctly.
 
 ### Day 11 — Mock receiver + HTTP sender
-- [ ] `MockReceiverController` (`ok`, `fail500`, `slow`, `flaky`) — dev profile only. Write yourself
-- [ ] `WebhookSender` interface + `JdkWebhookSender` using `java.net.http.HttpClient` (timeouts, no redirects)
-- [ ] `DeliveryOutcome` sealed interface + `ErrorClassifier` + table-driven unit test (LLD §7.4)
+- ✅ `MockReceiverController` (`ok`, `fail500`, `slow`, `flaky`) — dev profile only. Write yourself
+- ✅ `WebhookSender` interface + `JdkWebhookSender` using `java.net.http.HttpClient` (timeouts, no redirects)
+- ✅ `DeliveryOutcome` sealed interface + `ErrorClassifier` + table-driven unit test (LLD §7.4)
 - Learned / Stuck: 
 
 ### Day 12 — HMAC signing

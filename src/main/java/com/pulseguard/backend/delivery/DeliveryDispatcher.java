@@ -4,12 +4,15 @@ import com.pulseguard.backend.config.KafkaTopicConfig;
 import com.pulseguard.backend.entity.Endpoint;
 import com.pulseguard.backend.entity.EndpointState;
 import com.pulseguard.backend.port.BreakerPermit;
+import com.pulseguard.backend.port.BreakerState;
 import com.pulseguard.backend.port.BreakerStore;
 import com.pulseguard.backend.port.RetryPublisher;
 import com.pulseguard.backend.port.WebhookSender;
 import com.pulseguard.backend.repository.DeliveryRepository;
 import com.pulseguard.backend.repository.EndpointRepository;
 import jakarta.annotation.PreDestroy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -38,6 +41,8 @@ public class DeliveryDispatcher {
 
     /** The permits of one endpoint, with the limit they were created for (to notice a changed limit). */
     private record Gate(int limit, Semaphore permits) {}
+
+    private static final Logger log = LoggerFactory.getLogger(DeliveryDispatcher.class);
 
     private final EndpointRepository endpoints;
     private final WebhookSender sender;
@@ -152,9 +157,27 @@ public class DeliveryDispatcher {
      */
     private void reportToBreaker(Endpoint endpoint, DeliveryOutcome outcome) {
         if (outcome instanceof DeliveryOutcome.Retryable) {
-            breaker.recordFailure(endpoint.getId());
-        } else {
-            breaker.recordSuccess(endpoint.getId());
+            if (breaker.recordFailure(endpoint.getId()) == BreakerState.OPEN) {
+                changeState(endpoint, EndpointState.ACTIVE, EndpointState.PAUSED_BY_BREAKER);
+            }
+        } else if (breaker.recordSuccess(endpoint.getId()) == BreakerState.CLOSED) {
+            changeState(endpoint, EndpointState.PAUSED_BY_BREAKER, EndpointState.ACTIVE);
+        }
+    }
+
+    /**
+     * Shows the breaker's state on the endpoint. It only changes ACTIVE and PAUSED_BY_BREAKER into each other: the
+     * update is conditional, so an endpoint that a person disabled is never switched back on by a probe.
+     * Failing to save it must not fail the delivery: the call is already made, and the breaker itself still works.
+     */
+    private void changeState(Endpoint endpoint, EndpointState from, EndpointState to) {
+        if (endpoint.getState() != from) {
+            return;
+        }
+        try {
+            endpoints.transition(endpoint.getId(), from, to);
+        } catch (RuntimeException e) {
+            log.warn("Could not change endpoint {} from {} to {}: {}", endpoint.getId(), from, to, e.toString());
         }
     }
 

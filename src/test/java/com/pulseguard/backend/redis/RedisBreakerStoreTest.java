@@ -1,6 +1,7 @@
 package com.pulseguard.backend.redis;
 
 import com.pulseguard.backend.port.BreakerPermit;
+import com.pulseguard.backend.port.BreakerState;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
@@ -191,6 +192,27 @@ class RedisBreakerStoreTest {
         assertThat(field("state")).isEqualTo("OPEN");
         assertThat(String.valueOf(field("openedAt"))).isEqualTo(openedAt);
         assertThat(store.tryAcquire(endpoint)).isEqualTo(BreakerPermit.REJECT);
+    }
+
+    @Test
+    void theReportsAnswerWithTheStateAfterTheResult() {
+        for (int i = 0; i < THRESHOLD - 1; i++) {
+            assertThat(store.recordFailure(endpoint)).isEqualTo(BreakerState.CLOSED);
+        }
+        assertThat(store.recordFailure(endpoint)).isEqualTo(BreakerState.OPEN);
+        assertThat(store.recordSuccess(endpoint)).isEqualTo(BreakerState.OPEN);      // late success while open
+        waitForCooldown();
+        assertThat(store.recordSuccess(endpoint)).isEqualTo(BreakerState.CLOSED);    // the probe worked
+    }
+
+    @Test
+    void resetForgetsEverythingSoTheEndpointStartsClosed() {
+        openIt();
+
+        store.reset(endpoint);
+
+        assertThat(store.tryAcquire(endpoint)).isEqualTo(BreakerPermit.ALLOW);
+        assertThat(template.hasKey(key())).isFalse();
     }
 
     @Test

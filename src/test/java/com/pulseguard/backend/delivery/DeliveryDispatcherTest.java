@@ -4,6 +4,7 @@ import com.pulseguard.backend.config.KafkaTopicConfig;
 import com.pulseguard.backend.entity.Endpoint;
 import com.pulseguard.backend.entity.EndpointState;
 import com.pulseguard.backend.port.BreakerPermit;
+import com.pulseguard.backend.port.BreakerState;
 import com.pulseguard.backend.port.BreakerStore;
 import com.pulseguard.backend.port.RetryPublisher;
 import com.pulseguard.backend.port.WebhookSender;
@@ -193,6 +194,65 @@ class DeliveryDispatcherTest {
 
         verify(breaker).recordFailure(endpoint.getId());
         verify(breaker, never()).recordSuccess(any());
+    }
+
+    @Test
+    void whenTheBreakerOpensTheEndpointIsMarkedPausedByTheBreaker() {
+        Endpoint endpoint = endpoint(5, EndpointState.ACTIVE);
+        DeliveryOutcome.Retryable failure = new DeliveryOutcome.Retryable(503, "http 503", null);
+        when(retryPolicy.next(1, failure)).thenReturn(Optional.empty());
+        when(breaker.recordFailure(endpoint.getId())).thenReturn(BreakerState.OPEN);
+
+        dispatcher((m, e, h) -> failure, 100).dispatch(messageFor(endpoint)).join();
+
+        verify(endpoints).transition(endpoint.getId(), EndpointState.ACTIVE, EndpointState.PAUSED_BY_BREAKER);
+    }
+
+    @Test
+    void aFailureThatLeavesTheBreakerClosedDoesNotTouchTheEndpointState() {
+        Endpoint endpoint = endpoint(5, EndpointState.ACTIVE);
+        DeliveryOutcome.Retryable failure = new DeliveryOutcome.Retryable(503, "http 503", null);
+        when(retryPolicy.next(1, failure)).thenReturn(Optional.empty());
+        when(breaker.recordFailure(endpoint.getId())).thenReturn(BreakerState.CLOSED);
+
+        dispatcher((m, e, h) -> failure, 100).dispatch(messageFor(endpoint)).join();
+
+        verify(endpoints, never()).transition(any(), any(), any());
+    }
+
+    @Test
+    void aSuccessfulProbeMakesAPausedEndpointActiveAgain() {
+        Endpoint endpoint = endpoint(5, EndpointState.PAUSED_BY_BREAKER);
+        when(breaker.tryAcquire(endpoint.getId())).thenReturn(BreakerPermit.PROBE);
+        when(breaker.recordSuccess(endpoint.getId())).thenReturn(BreakerState.CLOSED);
+
+        dispatcher((m, e, h) -> new DeliveryOutcome.Success(200, 1), 100).dispatch(messageFor(endpoint)).join();
+
+        verify(endpoints).transition(endpoint.getId(), EndpointState.PAUSED_BY_BREAKER, EndpointState.ACTIVE);
+    }
+
+    @Test
+    void aHealthyActiveEndpointCausesNoStateWrites() {
+        Endpoint endpoint = endpoint(5, EndpointState.ACTIVE);
+        when(breaker.recordSuccess(endpoint.getId())).thenReturn(BreakerState.CLOSED);
+
+        dispatcher((m, e, h) -> new DeliveryOutcome.Success(200, 1), 100).dispatch(messageFor(endpoint)).join();
+
+        verify(endpoints, never()).transition(any(), any(), any());
+    }
+
+    @Test
+    void ifTheStateCannotBeSavedTheDeliveryIsStillRecorded() {
+        Endpoint endpoint = endpoint(5, EndpointState.ACTIVE);
+        DeliveryOutcome.Retryable failure = new DeliveryOutcome.Retryable(503, "http 503", null);
+        when(retryPolicy.next(1, failure)).thenReturn(Optional.empty());
+        when(breaker.recordFailure(endpoint.getId())).thenReturn(BreakerState.OPEN);
+        when(endpoints.transition(any(), any(), any())).thenThrow(new IllegalStateException("db busy"));
+        DeliveryMessage message = messageFor(endpoint);
+
+        dispatcher((m, e, h) -> failure, 100).dispatch(message).join();   // does not throw
+
+        verify(deliveries).record(eq(message), any());
     }
 
     @Test

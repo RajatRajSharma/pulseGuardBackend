@@ -1,6 +1,8 @@
 package com.pulseguard.backend.config;
 
+import com.pulseguard.backend.http.GuardedWebhookSender;
 import com.pulseguard.backend.http.JdkWebhookSender;
+import com.pulseguard.backend.http.SsrfGuard;
 import com.pulseguard.backend.http.SigningWebhookSender;
 import com.pulseguard.backend.port.WebhookSender;
 import com.pulseguard.backend.security.HmacSigner;
@@ -35,8 +37,16 @@ public class WebhookSenderConfig {
     WebhookSender webhookSender(HttpClient webhookHttpClient,
                                 @Value("${pulseguard.delivery.request-timeout:5s}") Duration requestTimeout,
                                 SecretCipher secretCipher,
+                                SsrfGuard ssrfGuard,
                                 Clock clock) {
         WebhookSender http = new JdkWebhookSender(webhookHttpClient, requestTimeout);
-        return new SigningWebhookSender(http, new HmacSigner(), secretCipher, clock);
+        WebhookSender signing = new SigningWebhookSender(http, new HmacSigner(), secretCipher, clock);
+        // Outermost: a blocked target is refused before its secret is decrypted or anything is sent.
+        return new GuardedWebhookSender(signing, ssrfGuard);
+    }
+
+    @Bean
+    SsrfGuard ssrfGuard(@Value("${pulseguard.delivery.allow-private-targets:false}") boolean allowPrivateTargets) {
+        return new SsrfGuard(allowPrivateTargets);
     }
 }

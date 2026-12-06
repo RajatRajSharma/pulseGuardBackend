@@ -138,6 +138,7 @@ Replies: `202` accepted · `200` duplicate · `400` bad data · `401` bad key ·
 | Rotate secret | `POST` | `/api/v1/endpoints/{id}/rotate-secret` | Makes a new signing secret (old one stops working after a grace period). | Control | Dashboard | JWT (admin role) |
 | Send test event | `POST` | `/api/v1/endpoints/{id}/test` | Sends a sample event to this URL so the user can check it works. | Control | Dashboard | JWT |
 | Re-enable | `POST` | `/api/v1/endpoints/{id}/enable` | Turns a paused/disabled endpoint back on (resets circuit breaker). | Control | Dashboard | JWT |
+| Disable | `POST` | `/api/v1/endpoints/{id}/disable` | Switches the endpoint off: nothing new is queued for it and queued events are not sent. | Control | Dashboard | JWT |
 
 ### 3.3 `DeliveryController` — what happened to each message
 

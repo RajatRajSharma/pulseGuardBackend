@@ -13,7 +13,8 @@ import java.util.UUID;
 
 /**
  * "Which endpoints of this tenant want this event type?" This runs for every event, so the answer is cached.
- * The cache holds each tenant's ACTIVE endpoints for 30 s and is cleared whenever an endpoint changes.
+ * The cache holds each tenant's endpoints that accept events (ACTIVE, and PAUSED_BY_BREAKER, whose events wait for it
+ * to recover) for 30 s and is cleared whenever an endpoint changes.
  */
 @Component
 public class EndpointMatcher {
@@ -52,7 +53,7 @@ public class EndpointMatcher {
     }
 
     private List<ActiveEndpoint> load(UUID tenantId) {
-        return endpointRepository.findAllByTenantIdAndState(tenantId, EndpointState.ACTIVE).stream()
+        return endpointRepository.findAllByTenantIdAndStateIn(tenantId, EndpointState.ACCEPTING_EVENTS).stream()
                 .map(endpoint -> new ActiveEndpoint(endpoint.getId(), Set.copyOf(endpoint.getEventTypes())))
                 .toList();
     }

@@ -12,9 +12,20 @@ public interface BreakerStore {
     /** Asks before a call. A PROBE must be followed by recordSuccess or recordFailure. */
     BreakerPermit tryAcquire(UUID endpointId);
 
-    /** The call failed in a way that says the endpoint is unhealthy (timeout, connection error, 5xx). */
-    void recordFailure(UUID endpointId);
+    /**
+     * The call failed in a way that says the endpoint is unhealthy (timeout, connection error, 5xx).
+     *
+     * @return the state after this failure
+     */
+    BreakerState recordFailure(UUID endpointId);
 
-    /** The call showed that the endpoint is reachable. */
-    void recordSuccess(UUID endpointId);
+    /**
+     * The call showed that the endpoint is reachable.
+     *
+     * @return the state after this success
+     */
+    BreakerState recordSuccess(UUID endpointId);
+
+    /** Forgets everything about the endpoint, so it starts closed. Used when a person enables the endpoint again. */
+    void reset(UUID endpointId);
 }

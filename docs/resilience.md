@@ -162,12 +162,74 @@ receiver that is trying to recover.
   base cooldown again. The key expires after twice the maximum cooldown, so removed endpoints clean themselves up.
 - Settings: `pulseguard.breaker.failure-threshold`, `base-cooldown`, `max-cooldown`, `probe-timeout`.
 
-## 11. Not built yet (so you do not assume it exists)
+## 11. SSRF guard (Day 19)
 
-- The SSRF guard (blocking private and loopback addresses) and endpoint states driven by the breaker.
+SSRF (server-side request forgery): the customer picks the webhook URL, and our server makes the request. Without a
+check the customer can point it at **our** network: `http://169.254.169.254/` (cloud credentials),
+`http://localhost:6379/` (our Redis), `http://10.0.0.5/admin`.
+
+`SsrfGuard` resolves the host itself and refuses the call if **any** address it resolves to is internal. It blocks
+loopback, private ranges, link-local (including `169.254.169.254`), carrier-grade NAT (`100.64/10`, Alibaba metadata),
+multicast, reserved and documentation ranges, IPv6 unique-local (`fc00::/7`, AWS `fd00:ec2::254`), and IPv6 forms that
+carry an IPv4 address (`::ffff:127.0.0.1`, `::127.0.0.1`, NAT64 `64:ff9b::`, 6to4 `2002::`). Only `http` and `https`
+are allowed, and no `user@` part in the URL. A host that cannot be resolved is blocked too.
+
+`GuardedWebhookSender` is the outermost sender: a blocked target is refused before the secret is decrypted or anything
+is sent. It is a **permanent** failure (the same URL will be blocked again), so the delivery goes to the dead-letter
+topic and the circuit breaker is not touched.
+
+Bypass attempts and why they fail:
+
+| Attempt | Why it fails |
+|---|---|
+| `127.1`, `2130706433`, `0x7f000001` (other ways to write 127.0.0.1) | We check the address the system resolves, not the text. Either it becomes 127.0.0.1 and is blocked, or it does not resolve and is blocked. |
+| `0177.0.0.1` (octal in other tools) | Java reads it as decimal 177.0.0.1. The HTTP client uses the same parser, so guard and client agree where the request goes. |
+| `127.0.0.1.nip.io`, a name that points to an internal address | The resolved address is checked, not the name. |
+| A name with one public and one private address | Every address is checked, because the client may use any. |
+| `::ffff:127.0.0.1`, `::127.0.0.1`, NAT64, 6to4 | The IPv4 address inside is extracted and checked. |
+| `http://good.example@127.0.0.1/` | URLs with `user@` are refused. |
+| `file:`, `gopher:`, `jar:` URLs | Only http and https. |
+| A redirect from a public URL to an internal one | The HTTP client never follows redirects (`followRedirects(NEVER)`). |
+| `metadata.google.internal` and similar names | They resolve to `169.254.169.254`, which is blocked. |
+| IPv6 zone ids (`fe80::1%eth0`) | Refused. |
+
+**What is NOT closed:** DNS rebinding. The guard resolves a name, then the HTTP client resolves it again to connect;
+a hostile DNS server could answer differently the second time. The JVM caches a successful lookup for 30 seconds, so
+the second lookup normally returns the checked address, but that is a mitigation, not a guarantee. A full fix connects to
+the checked IP directly (with the original host kept for the `Host` header and TLS name), which the JDK `HttpClient`
+does not support without a custom resolver. Also, URLs are checked when sent, not when the endpoint is created, because
+DNS can change after creation anyway.
+
+**Development mode:** `pulseguard.delivery.allow-private-targets=true` (set in `application.properties` for local
+development, where the mock receiver runs on localhost) also allows loopback and private ranges. Link-local and the
+metadata address stay blocked in both modes. Production must set it to `false` (the default when absent).
+
+## 12. Endpoint states (Day 19)
+
+| State | Meaning | New events | Queued events |
+|---|---|---|---|
+| `ACTIVE` | Normal | queued | sent |
+| `PAUSED_BY_BREAKER` | The circuit breaker is open | **still queued** | parked until the breaker lets a probe through |
+| `DISABLED` | Switched off by a person | not queued | not sent (saved as failed for good and dead-lettered) |
+
+- `ACTIVE → PAUSED_BY_BREAKER` when the breaker opens; `PAUSED_BY_BREAKER → ACTIVE` when the probe works. Both are
+  conditional updates (`UPDATE ... WHERE state = :from`), so the breaker can never switch a `DISABLED` endpoint back on.
+- **Paused endpoints must keep receiving events.** The matcher uses `ACTIVE` and `PAUSED_BY_BREAKER`. If it used only
+  `ACTIVE`, every event during an outage would be dropped at ingest instead of waiting for recovery.
+- `POST /endpoints/{id}/enable`: sets `ACTIVE` and clears the breaker in Redis. `POST /endpoints/{id}/disable`: sets
+  `DISABLED`. Both clear the matching cache. All three new calls are tenant-scoped: another tenant's id gives 404.
+- `POST /endpoints/{id}/test`: sends one signed `pulseguard.test` event now and returns
+  `{delivered, httpStatus, latencyMs, error}`. Nothing is saved and the breaker is not told. It is not a transaction,
+  so no database connection is held while a slow receiver answers.
+- Not done: a rate limit on `/test`. It makes an outbound request per call, so it should get one.
+
+## 13. Not built yet (so you do not assume it exists)
+
 - Replay of failed deliveries.
+- Closing the DNS rebinding gap completely (see section 11).
+- A rate limit on `POST /endpoints/{id}/test`.
 
-## 12. Questions to practise
+## 14. Questions to practise
 
 - Why must "check the state" and "become the probe" be one Lua script and not two Redis calls?
 - Why is a refused call not counted as an attempt, and what would happen to a down endpoint's messages if it were?

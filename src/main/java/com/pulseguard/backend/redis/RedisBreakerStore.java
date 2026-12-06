@@ -1,6 +1,7 @@
 package com.pulseguard.backend.redis;
 
 import com.pulseguard.backend.port.BreakerPermit;
+import com.pulseguard.backend.port.BreakerState;
 import com.pulseguard.backend.port.BreakerStore;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -48,16 +49,26 @@ public class RedisBreakerStore implements BreakerStore {
     }
 
     @Override
-    public void recordFailure(UUID endpointId) {
-        redis.execute(failure, List.of(key(endpointId)),
+    public BreakerState recordFailure(UUID endpointId) {
+        String state = redis.execute(failure, List.of(key(endpointId)),
                 String.valueOf(settings.failureThreshold()),
                 String.valueOf(settings.baseCooldown().toMillis()),
                 String.valueOf(settings.maxCooldown().toMillis()),
                 String.valueOf(settings.maxCooldown().toMillis() * 2));
+        return stateOf(state);
     }
 
     @Override
-    public void recordSuccess(UUID endpointId) {
-        redis.execute(success, List.of(key(endpointId)));
+    public BreakerState recordSuccess(UUID endpointId) {
+        return stateOf(redis.execute(success, List.of(key(endpointId))));
+    }
+
+    @Override
+    public void reset(UUID endpointId) {
+        redis.delete(key(endpointId));
+    }
+
+    private static BreakerState stateOf(String answer) {
+        return "OPEN".equals(answer) ? BreakerState.OPEN : BreakerState.CLOSED;
     }
 }

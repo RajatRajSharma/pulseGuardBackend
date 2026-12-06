@@ -1,6 +1,7 @@
 package com.pulseguard.backend.redis;
 
 import com.pulseguard.backend.port.BreakerPermit;
+import com.pulseguard.backend.port.BreakerState;
 import com.pulseguard.backend.port.BreakerStore;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -50,18 +51,29 @@ public class ResilientBreakerStore implements BreakerStore {
     }
 
     @Override
-    public void recordFailure(UUID endpointId) {
+    public BreakerState recordFailure(UUID endpointId) {
         try {
-            redisStore.recordFailure(endpointId);
+            return redisStore.recordFailure(endpointId);
         } catch (RuntimeException e) {
             failOpen(e);
+            return BreakerState.CLOSED;   // unknown, so nothing is paused because of it
         }
     }
 
     @Override
-    public void recordSuccess(UUID endpointId) {
+    public BreakerState recordSuccess(UUID endpointId) {
         try {
-            redisStore.recordSuccess(endpointId);
+            return redisStore.recordSuccess(endpointId);
+        } catch (RuntimeException e) {
+            failOpen(e);
+            return BreakerState.OPEN;     // unknown, so the endpoint is not marked healthy because of it
+        }
+    }
+
+    @Override
+    public void reset(UUID endpointId) {
+        try {
+            redisStore.reset(endpointId);
         } catch (RuntimeException e) {
             failOpen(e);
         }

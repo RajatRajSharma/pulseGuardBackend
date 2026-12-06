@@ -39,7 +39,7 @@ class EndpointMatcherTest {
     void returnsOnlyEndpointsSubscribedToTheEventType() {
         Endpoint payments = endpoint("payment.succeeded", "payment.failed");
         Endpoint refunds = endpoint("refund.created");
-        when(repo.findAllByTenantIdAndState(tenant, EndpointState.ACTIVE)).thenReturn(List.of(payments, refunds));
+        when(repo.findAllByTenantIdAndStateIn(tenant, EndpointState.ACCEPTING_EVENTS)).thenReturn(List.of(payments, refunds));
 
         assertThat(matcher.matching(tenant, "payment.succeeded")).containsExactly(payments.getId());
         assertThat(matcher.matching(tenant, "refund.created")).containsExactly(refunds.getId());
@@ -47,37 +47,44 @@ class EndpointMatcherTest {
     }
 
     @Test
+    void anEndpointPausedByTheBreakerStillGetsNewEventsButADisabledOneDoesNot() {
+        // If paused endpoints were left out here, every event during an outage would be dropped at ingest.
+        assertThat(EndpointState.ACCEPTING_EVENTS).containsExactly(EndpointState.ACTIVE, EndpointState.PAUSED_BY_BREAKER);
+        assertThat(EndpointState.ACCEPTING_EVENTS).doesNotContain(EndpointState.DISABLED);
+    }
+
+    @Test
     void matchingIsExactNotAPrefix() {
-        when(repo.findAllByTenantIdAndState(tenant, EndpointState.ACTIVE)).thenReturn(List.of(endpoint("payment")));
+        when(repo.findAllByTenantIdAndStateIn(tenant, EndpointState.ACCEPTING_EVENTS)).thenReturn(List.of(endpoint("payment")));
 
         assertThat(matcher.matching(tenant, "payment.succeeded")).isEmpty();
     }
 
     @Test
     void theDatabaseIsReadOncePerTenantNotOncePerEvent() {
-        when(repo.findAllByTenantIdAndState(tenant, EndpointState.ACTIVE)).thenReturn(List.of(endpoint("a")));
+        when(repo.findAllByTenantIdAndStateIn(tenant, EndpointState.ACCEPTING_EVENTS)).thenReturn(List.of(endpoint("a")));
 
         matcher.matching(tenant, "a");
         matcher.matching(tenant, "a");
         matcher.matching(tenant, "b");
 
-        verify(repo, times(1)).findAllByTenantIdAndState(tenant, EndpointState.ACTIVE);
+        verify(repo, times(1)).findAllByTenantIdAndStateIn(tenant, EndpointState.ACCEPTING_EVENTS);
     }
 
     @Test
     void anEmptyAnswerIsCachedToo() {
-        when(repo.findAllByTenantIdAndState(tenant, EndpointState.ACTIVE)).thenReturn(List.of());
+        when(repo.findAllByTenantIdAndStateIn(tenant, EndpointState.ACCEPTING_EVENTS)).thenReturn(List.of());
 
         matcher.matching(tenant, "a");
         matcher.matching(tenant, "a");
 
-        verify(repo, times(1)).findAllByTenantIdAndState(tenant, EndpointState.ACTIVE);
+        verify(repo, times(1)).findAllByTenantIdAndStateIn(tenant, EndpointState.ACCEPTING_EVENTS);
     }
 
     @Test
     void invalidateMakesTheNextCallReadTheDatabaseAgain() {
         Endpoint created = endpoint("a");
-        when(repo.findAllByTenantIdAndState(tenant, EndpointState.ACTIVE)).thenReturn(List.of(), List.of(created));
+        when(repo.findAllByTenantIdAndStateIn(tenant, EndpointState.ACCEPTING_EVENTS)).thenReturn(List.of(), List.of(created));
         assertThat(matcher.matching(tenant, "a")).isEmpty();
 
         matcher.invalidate(tenant);
@@ -89,8 +96,8 @@ class EndpointMatcherTest {
     void tenantsAreCachedSeparately() {
         UUID other = UUID.randomUUID();
         Endpoint mine = endpoint("a");
-        when(repo.findAllByTenantIdAndState(tenant, EndpointState.ACTIVE)).thenReturn(List.of(mine));
-        when(repo.findAllByTenantIdAndState(other, EndpointState.ACTIVE)).thenReturn(List.of());
+        when(repo.findAllByTenantIdAndStateIn(tenant, EndpointState.ACCEPTING_EVENTS)).thenReturn(List.of(mine));
+        when(repo.findAllByTenantIdAndStateIn(other, EndpointState.ACCEPTING_EVENTS)).thenReturn(List.of());
 
         assertThat(matcher.matching(tenant, "a")).containsExactly(mine.getId());
         assertThat(matcher.matching(other, "a")).isEmpty();

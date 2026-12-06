@@ -220,10 +220,15 @@ Goal: failures retry with backoff, poison messages land in DLQ, bad endpoints ge
 - Learned / Stuck: 
 
 ### Day 19 — SSRF guard + endpoint states
-- [ ] `SsrfGuard`: resolve host, block loopback/private/link-local/`169.254.169.254`, connect to resolved IP
-- [ ] Unit tests with tricky inputs (`localhost`, `127.1`, decimal IP, IPv6)
-- [ ] Endpoint state transitions (`ACTIVE` / `PAUSED_BY_BREAKER` / `DISABLED`); `POST /endpoints/{id}/enable`, `/test`
-- [ ] **(AI)** Think of bypass attempts I missed
+- ✅ `SsrfGuard`: resolve host, block loopback/private/link-local/`169.254.169.254`, connect to resolved IP — resolves and checks every address; `GuardedWebhookSender` wraps the sender. "Connect to the resolved IP" is only partly done: the JDK `HttpClient` resolves again, so DNS rebinding is reduced by the JVM's 30 s lookup cache but not closed (see `docs/resilience.md` section 11)
+- ✅ Unit tests with tricky inputs (`localhost`, `127.1`, decimal IP, IPv6) — `SsrfGuardTest`, 83 cases
+- ✅ Endpoint state transitions (`ACTIVE` / `PAUSED_BY_BREAKER` / `DISABLED`); `POST /endpoints/{id}/enable`, `/test` (plus `/disable`)
+- ✅ **(AI)** Think of bypass attempts I missed — table in `docs/resilience.md` section 11
+- Found while building it:
+  - The matcher only returned `ACTIVE` endpoints. Marking an endpoint `PAUSED_BY_BREAKER` would have made ingest drop every event during an outage, so the matcher now uses `ACTIVE` and `PAUSED_BY_BREAKER`.
+  - `::1` was first read as a "this-network" address and blocked `localhost` in dev mode; fixed, and the tests caught it.
+  - `0177.0.0.1` is decimal for Java (177.0.0.1), not octal. Guard and client use the same parser, so they agree.
+- Not run: API tests for the three new routes (they need Docker). The service logic is covered by `EndpointServiceStateTest`.
 - Learned / Stuck: 
 
 ### Day 20 — Replay + week review

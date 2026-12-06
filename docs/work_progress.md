@@ -197,10 +197,11 @@ Goal: failures retry with backoff, poison messages land in DLQ, bad endpoints ge
 - Learned / Stuck: 
 
 ### Day 17 — Retry consumer + DLQ
-- [ ] `RetryConsumer`: wait until `notBefore` using pause/seek (never `Thread.sleep` on poll thread)
-- [ ] `webhook-dlq` topic; `Permanent` and exhausted → DLQ, delivery status = `DLQ`
-- [ ] Test the worked example in LLD §14 by hand (503, 503, 200)
-- [ ] **(AI)** Poison-pill handling with `DefaultErrorHandler` + recoverer
+- ✅ `RetryConsumer`: wait until `notBefore` using pause/seek (never `Thread.sleep` on poll thread) — the same `DeliveryPollLoop`, a second instance (`retryPollLoop`) on the four retry topics with its own consumer group
+- ✅ `webhook-dlq` topic; `Permanent` and exhausted → DLQ, delivery status = `DLQ`
+- ✅ Test the worked example in LLD §14 (503, 503, 200) — `RetryFlowTest`, with the real policy and dispatcher, no Kafka needed
+- ✅ **(AI)** Poison-pill handling: the poll loop is manual (no listener container), so `DefaultErrorHandler` does not apply; the same job is done in `DeliveryPollLoop`: an unreadable message is copied raw to `webhook-dlq` with headers (source topic/partition/offset), and its offset is committed only after that copy is saved
+- Not run: end-to-end against a real broker (needs Docker). Do it once Docker is up: `curl` an event to an endpoint that returns 503 twice, and watch the three attempt rows appear.
 - Learned / Stuck: 
 
 ### Day 18 — Circuit breaker (Redis Lua)

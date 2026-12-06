@@ -4,6 +4,7 @@ import com.pulseguard.backend.config.KafkaTopicConfig;
 import com.pulseguard.backend.delivery.DeliveryMessage;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.apache.kafka.clients.producer.ProducerRecord;
 import org.mockito.ArgumentCaptor;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.SendResult;
@@ -11,10 +12,12 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Instant;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -59,6 +62,22 @@ class KafkaEventPublisherUnitTest {
         publisher.publishTo(KafkaTopicConfig.RETRY_1M, message).join();
 
         verify(kafka).send(eq(KafkaTopicConfig.RETRY_1M), eq(message.endpointId().toString()), anyString());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void publishRawSendsTheTextUnchangedWithHeaders() {
+        when(kafka.send(any(ProducerRecord.class)))
+                .thenReturn(CompletableFuture.completedFuture(mock(SendResult.class)));
+
+        publisher.publishRaw(KafkaTopicConfig.DLQ, "k", "not json at all", Map.of("x-error", "unreadable")).join();
+
+        ArgumentCaptor<ProducerRecord<String, String>> sent = ArgumentCaptor.forClass(ProducerRecord.class);
+        verify(kafka).send(sent.capture());
+        assertThat(sent.getValue().topic()).isEqualTo(KafkaTopicConfig.DLQ);
+        assertThat(sent.getValue().key()).isEqualTo("k");
+        assertThat(sent.getValue().value()).isEqualTo("not json at all");
+        assertThat(new String(sent.getValue().headers().lastHeader("x-error").value())).isEqualTo("unreadable");
     }
 
     @Test

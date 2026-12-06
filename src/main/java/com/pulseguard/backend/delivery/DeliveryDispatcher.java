@@ -1,5 +1,6 @@
 package com.pulseguard.backend.delivery;
 
+import com.pulseguard.backend.config.KafkaTopicConfig;
 import com.pulseguard.backend.entity.Endpoint;
 import com.pulseguard.backend.entity.EndpointState;
 import com.pulseguard.backend.port.RetryPublisher;
@@ -67,25 +68,28 @@ public class DeliveryDispatcher {
 
     private void process(DeliveryMessage message) {
         DeliveryOutcome outcome = deliver(message);
-        if (!(outcome instanceof DeliveryOutcome.Retryable retryable)) {
-            deliveries.record(message, outcome);
-            return;
-        }
 
-        Optional<RetryDecision> decision = retryPolicy.next(message.attempt(), retryable);
-        if (decision.isEmpty()) {
-            // No attempts left: the delivery ends as failed for good.
+        if (outcome instanceof DeliveryOutcome.Retryable retryable) {
+            Optional<RetryDecision> decision = retryPolicy.next(message.attempt(), retryable);
+            if (decision.isPresent()) {
+                // Save the failed attempt first, then queue the retry. If queueing fails, the future fails and the whole
+                // message is tried again later: the receiver may get it twice, but the retry is never lost.
+                deliveries.record(message, outcome);
+                RetryDecision next = decision.get();
+                retryPublisher.publishTo(next.topic(), message.nextAttempt(next.notBefore())).join();
+                return;
+            }
+            // No attempts left: the delivery ends as failed for good, like a permanent failure.
             int status = retryable.status() == null ? 0 : retryable.status();
-            deliveries.record(message, new DeliveryOutcome.Permanent(status,
-                    "retries exhausted after " + message.attempt() + " attempts: " + retryable.reason()));
-            return;
+            outcome = new DeliveryOutcome.Permanent(status,
+                    "retries exhausted after " + message.attempt() + " attempts: " + retryable.reason());
         }
 
-        // Save the failed attempt first, then queue the retry. If queueing fails, the future fails and the whole
-        // message is tried again later: the receiver may get it twice, but the retry is never lost.
         deliveries.record(message, outcome);
-        RetryDecision next = decision.get();
-        retryPublisher.publishTo(next.topic(), message.nextAttempt(next.notBefore())).join();
+        if (outcome instanceof DeliveryOutcome.Permanent) {
+            // Same order as for a retry: saved first, then queued. The dead-letter topic is where a replay starts from.
+            retryPublisher.publishTo(KafkaTopicConfig.DLQ, message).join();
+        }
     }
 
     private DeliveryOutcome deliver(DeliveryMessage message) {

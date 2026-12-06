@@ -129,6 +129,7 @@ class OffsetTrackerTest {
         Collections.shuffle(order);
 
         CountDownLatch start = new CountDownLatch(1);
+        long[] lastSeenOverall = {-1};
         try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
             for (long offset : order) {
                 pool.submit(() -> {
@@ -147,8 +148,11 @@ class OffsetTrackerTest {
                     lastSeen = next;
                 }
             }
+            lastSeenOverall[0] = lastSeen;
         }
 
-        assertThat(commit()).isEqualTo((long) count);
+        // The last commit inside the loop may already have been the final one; then there is nothing new to commit.
+        Long last = commit();
+        assertThat(last != null ? last : lastSeenOverall[0]).isEqualTo((long) count);
     }
 }

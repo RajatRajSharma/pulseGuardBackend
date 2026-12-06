@@ -3,6 +3,7 @@ package com.pulseguard.backend.kafka;
 import com.pulseguard.backend.config.KafkaTopicConfig;
 import com.pulseguard.backend.delivery.DeliveryDispatcher;
 import com.pulseguard.backend.delivery.DeliveryMessage;
+import com.pulseguard.backend.port.RetryPublisher;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.MockConsumer;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
@@ -12,18 +13,24 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -40,12 +47,20 @@ class DeliveryPollLoopTest {
     private final JsonMapper mapper = JsonMapper.builder().build();
     private final MockConsumer<String, String> consumer = new MockConsumer<>("earliest");
     private final DeliveryDispatcher dispatcher = mock(DeliveryDispatcher.class);
+    private final RetryPublisher deadLetters = mock(RetryPublisher.class);
+    private final AtomicReference<Instant> now = new AtomicReference<>(Instant.parse("2026-12-07T10:00:00Z"));
+    private final Clock clock = new Clock() {
+        @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+        @Override public Clock withZone(ZoneId zone) { return this; }
+        @Override public Instant instant() { return now.get(); }
+    };
     /** One future per dispatched message, in the order the loop dispatched them (= offset order on one partition). */
     private final List<CompletableFuture<Void>> started = new CopyOnWriteArrayList<>();
     private DeliveryPollLoop loop;
 
     @BeforeEach
     void setUp() {
+        when(deadLetters.publishRaw(any(), any(), any(), any())).thenReturn(CompletableFuture.completedFuture(null));
         when(dispatcher.dispatch(any())).thenAnswer(call -> {
             CompletableFuture<Void> future = new CompletableFuture<>();
             started.add(future);
@@ -62,12 +77,12 @@ class DeliveryPollLoopTest {
     }
 
     private DeliveryPollLoop.Settings settings(int pauseAbove, int resumeBelow, Duration drainTimeout) {
-        return new DeliveryPollLoop.Settings(true, Duration.ofMillis(10), pauseAbove, resumeBelow,
-                drainTimeout, Duration.ofMillis(50));
+        return new DeliveryPollLoop.Settings(true, "test-poll", List.of(KafkaTopicConfig.WEBHOOK_EVENTS),
+                Duration.ofMillis(10), pauseAbove, resumeBelow, drainTimeout, Duration.ofMillis(50));
     }
 
     private void startWith(DeliveryPollLoop.Settings settings, int validRecords) {
-        loop = new DeliveryPollLoop(() -> consumer, mapper, dispatcher, settings);
+        loop = new DeliveryPollLoop(() -> consumer, mapper, dispatcher, deadLetters, clock, settings);
         consumer.schedulePollTask(() -> {
             consumer.rebalance(List.of(TP0));
             consumer.updateBeginningOffsets(Map.of(TP0, 0L));
@@ -76,6 +91,12 @@ class DeliveryPollLoopTest {
             }
         });
         loop.start();
+    }
+
+    private String jsonDueAt(Instant notBefore) {
+        DeliveryMessage first = DeliveryMessage.firstAttempt(UUID.randomUUID(), UUID.randomUUID(),
+                UUID.randomUUID(), "payment.succeeded", "{}", now.get());
+        return mapper.writeValueAsString(first.nextAttempt(notBefore));
     }
 
     private String validJson() {
@@ -119,7 +140,7 @@ class DeliveryPollLoopTest {
 
     @Test
     void unreadableMessageDoesNotBlockTheCommit() {
-        loop = new DeliveryPollLoop(() -> consumer, mapper, dispatcher, settings(1000, 500, Duration.ofSeconds(2)));
+        loop = new DeliveryPollLoop(() -> consumer, mapper, dispatcher, deadLetters, clock, settings(1000, 500, Duration.ofSeconds(2)));
         consumer.schedulePollTask(() -> {
             consumer.rebalance(List.of(TP0));
             consumer.updateBeginningOffsets(Map.of(TP0, 0L));
@@ -133,6 +154,91 @@ class DeliveryPollLoopTest {
 
         await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(committed()).isEqualTo(2L));
         verify(dispatcher, times(1)).dispatch(any());
+    }
+
+    @Test
+    void unreadableMessageIsKeptInTheDeadLetterTopicWithItsOrigin() {
+        loop = new DeliveryPollLoop(() -> consumer, mapper, dispatcher, deadLetters, clock, settings(1000, 500, Duration.ofSeconds(2)));
+        consumer.schedulePollTask(() -> {
+            consumer.rebalance(List.of(TP0));
+            consumer.updateBeginningOffsets(Map.of(TP0, 0L));
+            consumer.addRecord(new ConsumerRecord<>(TP0.topic(), 0, 0, "key", "this is not json"));
+        });
+        loop.start();
+
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(committed()).isEqualTo(1L));
+        verify(deadLetters).publishRaw(eq(KafkaTopicConfig.DLQ), eq("key"), eq("this is not json"), argThat(headers ->
+                "0".equals(headers.get("x-source-offset")) && TP0.topic().equals(headers.get("x-source-topic"))));
+    }
+
+    @Test
+    void unreadableMessageIsNotCommittedUntilTheDeadLetterIsSaved() {
+        CompletableFuture<Void> saved = new CompletableFuture<>();
+        when(deadLetters.publishRaw(any(), any(), any(), any())).thenReturn(saved);
+        loop = new DeliveryPollLoop(() -> consumer, mapper, dispatcher, deadLetters, clock, settings(1000, 500, Duration.ofSeconds(2)));
+        consumer.schedulePollTask(() -> {
+            consumer.rebalance(List.of(TP0));
+            consumer.updateBeginningOffsets(Map.of(TP0, 0L));
+            consumer.addRecord(new ConsumerRecord<>(TP0.topic(), 0, 0, "key", "this is not json"));
+        });
+        loop.start();
+        pause(300);
+        assertThat(committed()).isNull();
+
+        saved.complete(null);
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(committed()).isEqualTo(1L));
+    }
+
+    @Test
+    void aMessageThatIsNotDueYetIsHeldBackAndDeliveredWhenItsTimeComes() {
+        Instant due = now.get().plusSeconds(60);
+        String held = jsonDueAt(due);
+        String behind = validJson();
+        loop = new DeliveryPollLoop(() -> consumer, mapper, dispatcher, deadLetters, clock, settings(1000, 500, Duration.ofSeconds(2)));
+        consumer.schedulePollTask(() -> {
+            consumer.rebalance(List.of(TP0));
+            consumer.updateBeginningOffsets(Map.of(TP0, 0L));
+            consumer.addRecord(new ConsumerRecord<>(TP0.topic(), 0, 0, "key", held));
+            consumer.addRecord(new ConsumerRecord<>(TP0.topic(), 0, 1, "key", behind));   // behind the held one
+        });
+        loop.start();
+
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(consumer.paused()).containsExactly(TP0));
+        pause(300);
+        assertThat(started).isEmpty();                       // neither message was handed over: order is kept
+        assertThat(consumer.position(TP0)).isZero();         // rewound to the held message, so nothing is skipped
+
+        // A real broker sends the rewound messages again. MockConsumer forgets what it has returned, so add them again.
+        consumer.schedulePollTask(() -> {
+            consumer.addRecord(new ConsumerRecord<>(TP0.topic(), 0, 0, "key", held));
+            consumer.addRecord(new ConsumerRecord<>(TP0.topic(), 0, 1, "key", behind));
+        });
+        pause(100);
+        now.set(due);
+        await().atMost(Duration.ofSeconds(5)).until(() -> started.size() >= 2);
+        assertThat(consumer.paused()).isEmpty();
+    }
+
+    @Test
+    void aHeldPartitionStaysPausedWhenBackpressureEnds() {
+        Instant due = now.get().plusSeconds(60);
+        loop = new DeliveryPollLoop(() -> consumer, mapper, dispatcher, deadLetters, clock, settings(2, 1, Duration.ofSeconds(2)));
+        TopicPartition tp1 = new TopicPartition(KafkaTopicConfig.WEBHOOK_EVENTS, 1);
+        consumer.schedulePollTask(() -> {
+            consumer.rebalance(List.of(TP0, tp1));
+            consumer.updateBeginningOffsets(Map.of(TP0, 0L, tp1, 0L));
+            consumer.addRecord(new ConsumerRecord<>(tp1.topic(), 1, 0, "key", jsonDueAt(due)));
+            consumer.addRecord(new ConsumerRecord<>(TP0.topic(), 0, 0, "key", validJson()));
+            consumer.addRecord(new ConsumerRecord<>(TP0.topic(), 0, 1, "key", validJson()));
+        });
+        loop.start();
+        waitUntilStarted(2);
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(consumer.paused()).containsExactlyInAnyOrder(TP0, tp1));
+
+        started.get(0).complete(null);
+        started.get(1).complete(null);                       // backpressure ends
+
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(consumer.paused()).containsExactly(tp1));
     }
 
     @Test

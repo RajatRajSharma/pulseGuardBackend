@@ -1,5 +1,6 @@
 package com.pulseguard.backend.delivery;
 
+import com.pulseguard.backend.config.KafkaTopicConfig;
 import com.pulseguard.backend.entity.Endpoint;
 import com.pulseguard.backend.entity.EndpointState;
 import com.pulseguard.backend.port.RetryPublisher;
@@ -9,6 +10,7 @@ import com.pulseguard.backend.repository.EndpointRepository;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -25,6 +27,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -39,6 +44,7 @@ class DeliveryDispatcherTest {
 
     @BeforeEach
     void setUp() {
+        when(retryPublisher.publishTo(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
         when(endpoints.findById(any())).thenAnswer(call -> Optional.ofNullable(endpointsById.get(call.<UUID>getArgument(0))));
     }
 
@@ -138,7 +144,8 @@ class DeliveryDispatcherTest {
         dispatcher((m, e, h) -> failure, 100).dispatch(message).join();
 
         verify(deliveries).record(message, new DeliveryOutcome.Permanent(503, "retries exhausted after 1 attempts: http 503"));
-        verifyNoInteractions(retryPublisher);
+        verify(retryPublisher).publishTo(KafkaTopicConfig.DLQ, message);   // the original message, for a later replay
+        verify(retryPublisher, never()).publishTo(eq("webhook-retry-5s"), any());
     }
 
     @Test
@@ -151,6 +158,39 @@ class DeliveryDispatcherTest {
         dispatcher((m, e, h) -> failure, 100).dispatch(message).join();
 
         verify(deliveries).record(message, new DeliveryOutcome.Permanent(0, "retries exhausted after 1 attempts: timeout"));
+    }
+
+    @Test
+    void permanentFailureIsSavedThenSentToTheDeadLetterTopic() {
+        Endpoint endpoint = endpoint(5, EndpointState.ACTIVE);
+        DeliveryMessage message = messageFor(endpoint);
+        DeliveryOutcome.Permanent failure = new DeliveryOutcome.Permanent(404, "http 404");
+
+        dispatcher((m, e, h) -> failure, 100).dispatch(message).join();
+
+        InOrder order = inOrder(deliveries, retryPublisher);
+        order.verify(deliveries).record(message, failure);
+        order.verify(retryPublisher).publishTo(KafkaTopicConfig.DLQ, message);
+        verifyNoInteractions(retryPolicy);
+    }
+
+    @Test
+    void successIsNeverSentToAnyTopic() {
+        Endpoint endpoint = endpoint(5, EndpointState.ACTIVE);
+
+        dispatcher((m, e, h) -> new DeliveryOutcome.Success(200, 1), 100).dispatch(messageFor(endpoint)).join();
+
+        verifyNoInteractions(retryPublisher);
+    }
+
+    @Test
+    void ifTheDeadLetterCannotBeSavedTheDispatchFailsSoTheMessageIsNotLost() {
+        Endpoint endpoint = endpoint(5, EndpointState.ACTIVE);
+        when(retryPublisher.publishTo(any(), any())).thenReturn(CompletableFuture.failedFuture(new IllegalStateException("broker down")));
+
+        assertThatThrownBy(() -> dispatcher((m, e, h) -> new DeliveryOutcome.Permanent(404, "http 404"), 100)
+                .dispatch(messageFor(endpoint)).join())
+                .hasRootCauseMessage("broker down");
     }
 
     @Test
@@ -175,6 +215,7 @@ class DeliveryDispatcherTest {
 
         verifyNoInteractions(sender);
         verify(deliveries).record(message, new DeliveryOutcome.Permanent(0, "endpoint not found"));
+        verify(retryPublisher).publishTo(KafkaTopicConfig.DLQ, message);
     }
 
     @Test
@@ -187,6 +228,7 @@ class DeliveryDispatcherTest {
 
         verifyNoInteractions(sender);
         verify(deliveries).record(message, new DeliveryOutcome.Permanent(0, "endpoint disabled"));
+        verify(retryPublisher).publishTo(KafkaTopicConfig.DLQ, message);
     }
 
     @Test

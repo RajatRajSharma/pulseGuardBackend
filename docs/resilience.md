@@ -16,7 +16,7 @@ time, and one bad endpoint never hurts the others.*
 | **Bulkhead** | Separate resource pools, so one failure cannot use up everything. | Per-endpoint semaphore + global semaphore in `DeliveryDispatcher`. |
 | **Backpressure** | When we are overloaded, slow the input instead of dying. | `DeliveryPollLoop` pauses reading at 1000 unfinished, resumes at 500. |
 | **Graceful degradation** | If a helper is down, keep the core working. | Rate limiter falls back to in-memory when Redis is down. |
-| **Dead-letter queue (DLQ)** | A place for messages that cannot succeed, so they do not block others. | A delivery that used all attempts ends as failed for good (the DLQ topic itself is not built yet). |
+| **Dead-letter queue (DLQ)** | A place for messages that cannot succeed, so they do not block others. | `webhook-dlq` gets deliveries that failed for good and unreadable messages (section 9). |
 | **Poison message** | A message that always fails to process. | Unreadable JSON is logged and skipped, so it cannot block its partition. |
 
 ## 2. Delivery guarantees, in plain words
@@ -38,7 +38,7 @@ POST /events -> Kafka webhook-events -> poll thread -> virtual thread -> HTTP to
 |---|---|---|
 | Receiver returns 503 / times out | Attempt saved as `RETRYING`; the job goes to `webhook-retry-5s`, then `1m`, `10m`, `1h` | The retry message is in Kafka, which stores it on disk. |
 | Receiver returns 404 / redirect | `Permanent`: saved as failed for good, no retry | Retrying cannot help, so we stop early. |
-| All 5 attempts fail | Saved as failed for good with the reason "retries exhausted" | The last error is stored with the delivery. |
+| All 5 attempts fail | Saved as failed for good (`DLQ`) with the reason "retries exhausted", and copied to `webhook-dlq` | The last error is stored with the delivery, and the message waits in the dead-letter topic for a replay. |
 | Receiver sends `Retry-After: 120` | We wait the longer of our delay and the hint | We respect what the receiver asked for. |
 | Database is down while saving | The same delivery is tried again after a short delay; the offset is **not** committed | The offset only moves after a saved result. |
 | Retry topic cannot be reached | The dispatch fails and the whole job is tried again | The receiver may get it twice (at-least-once), but the retry is not lost. |
@@ -46,7 +46,7 @@ POST /events -> Kafka webhook-events -> poll thread -> virtual thread -> HTTP to
 | Rebalance (another worker joins) | Revoked partitions are drained and committed before they move | The new owner does not repeat finished work. |
 | Too many deliveries at once | Reading from Kafka pauses; polling goes on so the group still sees us | Kafka keeps the messages; we just read them later. |
 | One endpoint is very slow | Its own semaphore fills up; other endpoints still have permits | Bulkhead. Per-endpoint permit is taken **before** the global one. |
-| Unreadable message | Logged and skipped | It would block its partition forever otherwise. |
+| Unreadable message | Copied untouched to `webhook-dlq`, then skipped | It would block its partition forever otherwise; the copy keeps it for a person to look at. |
 
 ## 4. Retry schedule (Day 16)
 
@@ -62,8 +62,8 @@ POST /events -> Kafka webhook-events -> poll thread -> virtual thread -> HTTP to
 - Jitter: the wait is multiplied by a random number from 0.8 to 1.2.
 - Why one topic per wait time? A message waiting an hour in the same topic as a 5-second message would block
   everything behind it (Kafka reads a partition in order). Separate topics keep each wait independent.
-- The retry message carries `notBefore`. The consumer that waits until that time is the next step; it must
-  `pause()` the partition and not call `Thread.sleep` on the poll thread, or Kafka thinks the consumer is dead.
+- The retry message carries `notBefore`. The retry loop waits until that time with `pause()` and `seek` (section 8),
+  and never with `Thread.sleep` on the poll thread, or Kafka thinks the consumer is dead.
 - Key = endpoint id, so one endpoint's retries stay in order.
 
 ## 5. The offset watermark (why we need `OffsetTracker`)
@@ -96,15 +96,45 @@ it; the new owner repeats the unfinished messages. That is safe because of at-le
 5. Put a limit on everything: time, concurrency, attempts, queue size.
 6. Classify errors first (retryable or permanent); only then decide how to retry.
 
-## 8. Not built yet (so you do not assume it exists)
+## 8. Waiting for `notBefore` without blocking (Day 17)
 
-- The consumer that reads the retry topics and waits for `notBefore`.
-- The `webhook-dlq` topic and the status `DLQ` for exhausted deliveries.
+The retry loop is the same `DeliveryPollLoop`, started a second time on the four retry topics (its own consumer
+group, because a group must not mix loops that read different topics). When it reads a message whose
+`notBefore` is still in the future it does three things, and never sleeps:
+
+1. `seek` the partition back to that message, so it is read again later and not lost;
+2. `pause` that partition, so Kafka sends nothing more from it;
+3. remember the time. Each loop turn, partitions whose time has come are `resume`d.
+
+Polling continues for the other partitions, so the consumer stays in the group (a consumer that does not call
+`poll` for `max.poll.interval.ms` is thrown out). The rest of that partition's records in the same batch are
+ignored, because they are behind the held message and will be fetched again after the seek. Two pauses can overlap
+(waiting for a time, and backpressure), so the general resume skips partitions that still wait.
+
+## 9. The dead-letter topic (Day 17)
+
+`webhook-dlq` receives two kinds of message:
+
+| What | When | Shape |
+|---|---|---|
+| A delivery that failed for good | status 4xx that cannot succeed, redirect, endpoint missing/disabled, or attempts used up | The `DeliveryMessage` JSON of the last attempt. The reason is in the `delivery_attempt` row. Status in the database is `DLQ`. |
+| An unreadable message (poison pill) | JSON that cannot be parsed | The original text, untouched, with headers `x-source-topic`, `x-source-partition`, `x-source-offset`, `x-error`. |
+
+Order of steps: save the result in the database, then publish to the dead-letter topic, then the offset can be
+committed. If publishing fails, the whole message is tried again, so a failed delivery is never silently dropped.
+Messages in Kafka are kept for the topic's retention (7 days by default), so replay has to happen in that time.
+
+## 10. Not built yet (so you do not assume it exists)
+
 - The circuit breaker per endpoint (stop calling a dead receiver) and the SSRF guard.
 - Replay of failed deliveries.
 
-## 9. Questions to practise
+## 11. Questions to practise
 
+- Why is a partition `seek`ed back when its message is early, instead of just skipping the message?
+- Why does the retry loop need its own consumer group?
+- What would happen to the group if the retry loop called `Thread.sleep(60_000)` on the poll thread?
+- Why does an unreadable message go to the dead-letter topic before its offset is committed?
 - Why is a retry published **after** the attempt is saved, and what is the cost of that order?
 - What goes wrong if all 1000 failed deliveries retry at exactly +5 s? (Thundering herd; jitter.)
 - Why can a retry topic not use `Thread.sleep` to wait for `notBefore`?

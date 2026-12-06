@@ -5,6 +5,8 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.kafka.config.TopicBuilder;
 
+import java.util.List;
+
 @Configuration
 public class KafkaTopicConfig {
 
@@ -13,6 +15,10 @@ public class KafkaTopicConfig {
     public static final String RETRY_1M = "webhook-retry-1m";
     public static final String RETRY_10M = "webhook-retry-10m";
     public static final String RETRY_1H = "webhook-retry-1h";
+    public static final String DLQ = "webhook-dlq";
+
+    /** Every retry topic, in the order of their waiting time. */
+    public static final List<String> RETRY_TOPICS = List.of(RETRY_5S, RETRY_1M, RETRY_10M, RETRY_1H);
 
     /**
      * Spring creates this topic at startup if it does not exist.
@@ -48,5 +54,12 @@ public class KafkaTopicConfig {
     @Bean
     NewTopic retry1hTopic() {
         return TopicBuilder.name(RETRY_1H).partitions(3).replicas(1).build();
+    }
+
+    // Dead-letter topic: deliveries that failed for good, and messages that could not be read.
+    // Kafka keeps messages for the default retention (7 days), so replay must happen within that time.
+    @Bean
+    NewTopic dlqTopic() {
+        return TopicBuilder.name(DLQ).partitions(3).replicas(1).build();
     }
 }
